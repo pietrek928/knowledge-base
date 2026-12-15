@@ -4,6 +4,7 @@
  * falls back to improved synthetic DOM events if debugger is unavailable.
  */
 import { TrustedAction, MsgType, gaussMs } from "../shared/constants.js";
+import { getRemoteCommandId, pageCursor } from "../content/page_state.js";
 import {
   normalizePrompt,
   composeCompareNormalize,
@@ -22,19 +23,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   };
 
   // Persist cursor across actions (avoid teleporting ±80px each click).
-  const cursor = () => {
-    if (!globalThis.__KB_CURSOR__) {
-      globalThis.__KB_CURSOR__ = {
-        x: window.innerWidth * 0.5,
-        y: window.innerHeight * 0.5,
-      };
-    }
-    return globalThis.__KB_CURSOR__;
-  };
+  const cursor = () => pageCursor();
 
   const callTrusted = async (action, payload = {}) => {
     try {
-      const commandId = globalThis.__KB_CS_STATE?.remoteCommandId || null;
+      const commandId = getRemoteCommandId();
       const res = await chrome.runtime.sendMessage({
         type: MsgType.TRUSTED_INPUT,
         action,

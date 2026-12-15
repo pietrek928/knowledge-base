@@ -14,42 +14,19 @@ import {
 } from "../shared/constants.js";
 import * as H from "../human/index.js";
 import * as Models from "../models/index.js";
+import * as Page from "./page_state.js";
 
 // Bumped with manifest; background reloads the tab when this mismatches.
 const EXT_BUILD =
   (typeof chrome !== "undefined" && chrome.runtime?.getManifest?.()?.version) || "0.3.18";
-const CONTENT_HASH =
-  (typeof globalThis !== "undefined" && globalThis.__KB_BUILD_META__?.contentHash) || "";
+const CONTENT_HASH = Page.buildContentHash();
 
 const PAGE_SIZE = 10;
 const MAX_RPC_PAGES = 8;
 const gSleep = (mean, sigma, min, max) => H.sleep(gaussMs(mean, sigma, min, max));
 
-/** Page-lifetime CS mutables — survive same-hash reinject; abort hook always reads this bag. */
-const CS = (globalThis.__KB_CS_STATE ||= {
-  generation: 0,
-  remoteAborted: false,
-  remoteActive: false,
-  remoteCommandId: null,
-  extracting: false,
-  batchexecuteReqId: 100000 + Math.floor(Math.random() * 9000),
-  debounceTimer: null,
-  lastAttemptAt: 0,
-  lastScheduledCid: null,
-});
-// Same-hash reinject keeps the old bag; add fields introduced after it was created.
-if (!Object.prototype.hasOwnProperty.call(CS, "remoteCommandId")) CS.remoteCommandId = null;
-
-const isRemoteAborted = () => !!CS.remoteAborted;
-const setRemoteAborted = (v) => {
-  CS.remoteAborted = !!v;
-};
-const throwIfRemoteAborted = () => {
-  if (!isRemoteAborted()) return;
-  throw Object.assign(new Error("command cancelled"), { cancelled: true });
-};
-// Always rebind — models/index.js and reinjected worlds must call the CS-backed hook.
-globalThis.__kbThrowIfRemoteAborted = throwIfRemoteAborted;
+// Always rebind — models (and reinjected worlds) call the page-state abort hook.
+Page.bindThrowIfRemoteAborted();
 
 const conversationIdFromUrl = (href = location.href) => {
   const m = String(href).match(/\/app\/([a-f0-9]+)(?:[/?#]|$)/i);
@@ -677,8 +654,7 @@ const fetchPage = async (conversationId, cursor, runtime) => {
   const inner = JSON.stringify(args);
   // "generic" is what the real web client also uses in f.req; keep it but send real sid/bl/_reqid.
   const freq = JSON.stringify([[["hNvQHb", inner, null, "generic"]]]);
-  const reqId = CS.batchexecuteReqId;
-  CS.batchexecuteReqId += 100000;
+  const reqId = Page.nextBatchexecuteReqId();
   const params = new URLSearchParams({
     rpcids: "hNvQHb",
     "source-path": `/app/${conversationId.replace(/^c_/, "")}`,
@@ -743,11 +719,11 @@ const pageTitle = () => {
 const runExtractAndSend = async ({ force = false } = {}) => {
   const id = conversationIdFromUrl();
   if (!id) return;
-  if (CS.extracting || CS.remoteActive) return;
+  if (Page.isExtracting() || Page.isRemoteActive()) return;
   const now = Date.now();
-  if (!force && now - CS.lastAttemptAt < gaussMs(60_000, 12_000, 40_000, 95_000)) return;
-  CS.lastAttemptAt = now;
-  CS.extracting = true;
+  if (!force && now - Page.lastAttemptAt() < gaussMs(60_000, 12_000, 40_000, 95_000)) return;
+  Page.setLastAttemptAt(now);
+  Page.setExtracting(true);
   try {
     const { turns, complete } = await extractFullThread(id);
     chrome.runtime.sendMessage({
@@ -771,17 +747,18 @@ const runExtractAndSend = async ({ force = false } = {}) => {
       error: String(err?.message ?? err),
     });
   } finally {
-    CS.extracting = false;
+    Page.setExtracting(false);
   }
 };
 
 const scheduleExtract = () => {
   const id = conversationIdFromUrl();
   if (!id) return;
-  clearTimeout(CS.debounceTimer);
-  CS.debounceTimer = setTimeout(
-    () => runExtractAndSend({ force: false }),
-    gaussMs(4200, 900, 2200, 7500)
+  Page.setExtractDebounce(
+    setTimeout(
+      () => runExtractAndSend({ force: false }),
+      gaussMs(4200, 900, 2200, 7500)
+    )
   );
 };
 
@@ -914,7 +891,7 @@ const waitForComposerAttachment = async (composer, opts = {}) => {
   const want = baseline + minCount;
   const deadline = Date.now() + 12_000;
   while (Date.now() < deadline) {
-    throwIfRemoteAborted();
+    Page.throwIfRemoteAborted();
     if (countComposerAttachments(composer) >= want) return true;
     await gSleep(450, 120, 200, 850);
   }
@@ -932,7 +909,7 @@ const pasteImagesIntoComposer = async (composer, images, params) => {
   if (!list.length) return;
   const baseline = countComposerAttachments(composer);
   for (let i = 0; i < list.length; i++) {
-    throwIfRemoteAborted();
+    Page.throwIfRemoteAborted();
     const img = list[i];
     try {
       await H.humanPasteImage(composer, img);
@@ -1328,7 +1305,7 @@ const maybeFlatAnswerNudge = async (state, bodyLen) => {
   if (now - state.start >= state.hardLimitMs - 5_000) return false;
 
   state.lastNudgeAt = now;
-  throwIfRemoteAborted();
+  Page.throwIfRemoteAborted();
 
   const tail = latestResponseTailEl();
   const root = H.resolveScrollRoot(tail || document.body);
@@ -1370,7 +1347,7 @@ const waitForGenerationEnd = async (timeoutMs, onProgress) => {
   const state = createGenerationWaitState(timeoutMs);
 
   while (true) {
-    throwIfRemoteAborted();
+    Page.throwIfRemoteAborted();
     const now = Date.now();
     const elapsed = now - state.start;
     if (elapsed >= state.hardLimitMs) break;
@@ -1407,7 +1384,7 @@ const waitForGenerationEnd = async (timeoutMs, onProgress) => {
         );
         let grew = false;
         while (Date.now() < reWaitUntil) {
-          throwIfRemoteAborted();
+          Page.throwIfRemoteAborted();
           const again = generationProgressSignals();
           if (again.len > peakAtQuiet + 40) {
             state.peakLen = Math.max(state.peakLen, again.len);
@@ -1738,9 +1715,9 @@ const remoteSearchMessages = async (params) => {
 };
 
 const remoteListModels = async (params = {}, emit) => {
-  throwIfRemoteAborted();
+  Page.throwIfRemoteAborted();
   const listed = await Models.listUnlockedModels(params || {}, emit);
-  throwIfRemoteAborted();
+  Page.throwIfRemoteAborted();
   // Newer scrapers return { models, locked, debug, thinking_levels }; keep array return compatible.
   const models = Array.isArray(listed) ? listed : listed?.models || [];
   const locked = Array.isArray(listed) ? [] : listed?.locked || [];
@@ -1851,7 +1828,7 @@ const findNewChatControl = () => {
 
 /** Force a blank Gemini thread before compose when no conversation_id was requested. */
 const ensureNewChat = async ({ debug = false } = {}) => {
-  throwIfRemoteAborted();
+  Page.throwIfRemoteAborted();
   const turnCount = () =>
     document.querySelectorAll("user-query, model-response").length;
   // Blank = no cid AND no turns. "/app" with remounted densify still has turns.
@@ -1876,7 +1853,7 @@ const ensureNewChat = async ({ debug = false } = {}) => {
   await H.humanClick(ctrl);
   const deadline = Date.now() + gaussMs(9000, 1200, 6000, 14000);
   while (Date.now() < deadline) {
-    throwIfRemoteAborted();
+    Page.throwIfRemoteAborted();
     if (await confirmBlank()) {
       return { ok: true, skipped: false, conversation_id: conversationIdFromUrl() };
     }
@@ -1899,7 +1876,7 @@ const selectModelForQuery = async (params, emit) => {
   if (!modelRequested) {
     return { modelRequested, effortRequested, modelActualLabel };
   }
-  throwIfRemoteAborted();
+  Page.throwIfRemoteAborted();
   const sel = await Models.selectModelAndEffort(
     modelRequested,
     effortRequested || Effort.MEDIUM,
@@ -1912,7 +1889,7 @@ const selectModelForQuery = async (params, emit) => {
 };
 
 const composePromptInGemini = async (text, params, emit) => {
-  throwIfRemoteAborted();
+  Page.throwIfRemoteAborted();
   const composer = findComposer();
   if (!composer) {
     if (params.debug) throw Models.failWithDebug("composer not found", "composer_not_found");
@@ -1925,7 +1902,7 @@ const composePromptInGemini = async (text, params, emit) => {
     /* ignore */
   }
   await gSleep(900, 250, 450, 1600);
-  throwIfRemoteAborted();
+  Page.throwIfRemoteAborted();
   try {
     await H.wanderPointer();
   } catch {
@@ -1933,7 +1910,7 @@ const composePromptInGemini = async (text, params, emit) => {
   }
   await H.betweenActions();
   await emit(EventType.DELTA, { composing: true, response_len: 0 });
-  throwIfRemoteAborted();
+  Page.throwIfRemoteAborted();
   try {
     composer.focus?.();
   } catch {
@@ -1951,7 +1928,7 @@ const composePromptInGemini = async (text, params, emit) => {
     }
     throw err;
   }
-  throwIfRemoteAborted();
+  Page.throwIfRemoteAborted();
   await emit(EventType.DELTA, { composing: true, response_len: 0 });
   if (!H.composerHasPrompt(composer, text)) {
     const msg = "composer does not contain full prompt; refusing to send";
@@ -1962,7 +1939,7 @@ const composePromptInGemini = async (text, params, emit) => {
   if (Array.isArray(params.images) && params.images.length) {
     await emit(EventType.DELTA, { composing: true, response_len: 0, attaching: true });
     await pasteImagesIntoComposer(composer, params.images, params);
-    throwIfRemoteAborted();
+    Page.throwIfRemoteAborted();
     await emit(EventType.DELTA, { composing: true, response_len: 0, attaching: false });
   }
   await H.betweenActions();
@@ -1970,7 +1947,7 @@ const composePromptInGemini = async (text, params, emit) => {
 };
 
 const submitPromptAndWaitForCid = async (composer, text, params, emit) => {
-  throwIfRemoteAborted();
+  Page.throwIfRemoteAborted();
   const userQueryCount = () => document.querySelectorAll("user-query").length;
   const snapBefore = {
     responseLen: responseTextLen(),
@@ -1987,7 +1964,7 @@ const submitPromptAndWaitForCid = async (composer, text, params, emit) => {
   const pollSubmitStart = async (deadlineMs) => {
     const t0 = Date.now();
     while (Date.now() - t0 < deadlineMs) {
-      throwIfRemoteAborted();
+      Page.throwIfRemoteAborted();
       if (submitStarted()) return true;
       await gSleep(280, 70, 140, 480);
     }
@@ -2018,7 +1995,7 @@ const submitPromptAndWaitForCid = async (composer, text, params, emit) => {
 
   let id = conversationIdFromUrl();
   for (let i = 0; i < 24 && !id; i++) {
-    throwIfRemoteAborted();
+    Page.throwIfRemoteAborted();
     await gSleep(260, 60, 140, 450);
     id = conversationIdFromUrl();
   }
@@ -2158,7 +2135,7 @@ const salvageTurnsWithSnap = (
 const remoteQuery = async (params, emit) => {
   const text = params.text || "";
   if (!text) throw new Error("query text required");
-  throwIfRemoteAborted();
+  Page.throwIfRemoteAborted();
 
   if (params.conversation_id) {
     assertOnConversation(params.conversation_id);
@@ -2176,7 +2153,7 @@ const remoteQuery = async (params, emit) => {
 
   const timeoutMs = Math.max(15, Math.min(600, Number(params.timeout_s) || 180)) * 1000;
   const gen = await waitForGenerationEnd(timeoutMs, (p) => emit(EventType.DELTA, p));
-  throwIfRemoteAborted();
+  Page.throwIfRemoteAborted();
 
   const snapUserText = await snapUserPromptDom();
   await readLastReplyHuman({ reason: "post_done" });
@@ -2184,7 +2161,7 @@ const remoteQuery = async (params, emit) => {
 
   id = conversationIdFromUrl() || id;
   for (let i = 0; i < 20 && !id; i++) {
-    throwIfRemoteAborted();
+    Page.throwIfRemoteAborted();
     await gSleep(260, 60, 140, 450);
     id = conversationIdFromUrl();
   }
@@ -2204,9 +2181,9 @@ const remoteQuery = async (params, emit) => {
     });
   }
 
-  throwIfRemoteAborted();
+  Page.throwIfRemoteAborted();
   let { turns, complete, source } = await extractQueryTurns(id, text, gen, timeoutMs);
-  throwIfRemoteAborted();
+  Page.throwIfRemoteAborted();
   ({ turns, complete, source } = salvageTurnsWithSnap(
     turns,
     complete,
@@ -2305,17 +2282,18 @@ const handleRemoteMessage = (msg, _sender, sendResponse) => {
     case MsgType.REMOTE_CANCEL: {
       const cid = msg.commandId;
       // Cancel is per command. A stale cancel for another id must not abort this tab's slot.
-      if (cid && CS.remoteCommandId && cid !== CS.remoteCommandId) {
+      const activeId = Page.getRemoteCommandId();
+      if (cid && activeId && cid !== activeId) {
         sendResponse({ ok: true, ignored: true });
         return true;
       }
-      setRemoteAborted(true);
+      Page.setRemoteAborted(true);
       sendResponse({ ok: true, aborted: true });
       return true;
     }
 
     case MsgType.REMOTE: {
-      if (CS.remoteActive) {
+      if (Page.isRemoteActive()) {
         sendResponse({
           ok: false,
           error: "remote command already active on this tab",
@@ -2323,14 +2301,14 @@ const handleRemoteMessage = (msg, _sender, sendResponse) => {
         return true;
       }
       const { commandId, kind, params } = msg;
-      const genAtStart = CS.generation;
-      CS.remoteCommandId = commandId || null;
-      setRemoteAborted(false);
-      CS.remoteActive = true;
+      const genAtStart = Page.generation();
+      Page.setRemoteCommandId(commandId || null);
+      Page.setRemoteAborted(false);
+      Page.setRemoteActive(true);
       (async () => {
-        const stillMine = () => CS.generation === genAtStart;
+        const stillMine = () => Page.generation() === genAtStart;
         const emit = async (type, payload) => {
-          if (!stillMine() || isRemoteAborted()) return;
+          if (!stillMine() || Page.isRemoteAborted()) return;
           chrome.runtime.sendMessage({
             type: MsgType.REMOTE_EVENT,
             commandId,
@@ -2341,7 +2319,7 @@ const handleRemoteMessage = (msg, _sender, sendResponse) => {
         try {
           const result = await runRemoteKind(kind, params || {}, emit);
           if (!stillMine()) return;
-          if (isRemoteAborted()) {
+          if (Page.isRemoteAborted()) {
             sendResponse({
               ok: false,
               error: "command cancelled",
@@ -2370,9 +2348,9 @@ const handleRemoteMessage = (msg, _sender, sendResponse) => {
           });
         } finally {
           if (stillMine()) {
-            CS.remoteActive = false;
-            if (CS.remoteCommandId === commandId) CS.remoteCommandId = null;
-            setRemoteAborted(false);
+            Page.setRemoteActive(false);
+            Page.clearRemoteCommandIdIf(commandId);
+            Page.setRemoteAborted(false);
           }
         }
       })();
@@ -2385,13 +2363,13 @@ const handleRemoteMessage = (msg, _sender, sendResponse) => {
 };
 
 // Same-world re-inject of the same build must not tear down an in-flight query —
-// but always rebind the abort hook to the CS-backed function.
-if (globalThis.__KB_CONTENT_HASH_ACTIVE === CONTENT_HASH && globalThis.__KB_CONTENT_LISTENER) {
-  globalThis.__kbThrowIfRemoteAborted = throwIfRemoteAborted;
+// but always rebind the abort hook to the page-state function.
+if (Page.contentHashActive() === CONTENT_HASH && Page.contentListener()) {
+  Page.bindThrowIfRemoteAborted();
 } else {
   // New build or new world: ask prior worlds to dispose, then register.
   window.dispatchEvent(new Event(KB_CS_SUPERSEDE));
-  globalThis.__KB_CONTENT_HASH_ACTIVE = CONTENT_HASH;
+  Page.setContentHashActive(CONTENT_HASH);
 
   let csDisposed = false;
   const csDisposers = {
@@ -2404,14 +2382,12 @@ if (globalThis.__KB_CONTENT_HASH_ACTIVE === CONTENT_HASH && globalThis.__KB_CONT
   const disposeContentBoot = () => {
     if (csDisposed) return;
     csDisposed = true;
-    setRemoteAborted(true);
-    CS.generation += 1;
-    CS.remoteActive = false;
-    CS.remoteCommandId = null;
-    if (globalThis.__KB_CONTENT_HASH_ACTIVE === CONTENT_HASH) {
-      globalThis.__KB_CONTENT_HASH_ACTIVE = "";
-    }
-    globalThis.__KB_CONTENT_LISTENER = null;
+    Page.setRemoteAborted(true);
+    Page.bumpGeneration();
+    Page.setRemoteActive(false);
+    Page.setRemoteCommandId(null);
+    Page.clearContentHashActiveIf(CONTENT_HASH);
+    Page.setContentListener(null);
     if (csDisposers.onMessage) {
       chrome.runtime.onMessage.removeListener(csDisposers.onMessage);
       csDisposers.onMessage = null;
@@ -2426,25 +2402,22 @@ if (globalThis.__KB_CONTENT_HASH_ACTIVE === CONTENT_HASH && globalThis.__KB_CONT
     }
     for (const tid of csDisposers.pollTimeoutIds) clearTimeout(tid);
     csDisposers.pollTimeoutIds = [];
-    if (CS.debounceTimer) {
-      clearTimeout(CS.debounceTimer);
-      CS.debounceTimer = null;
-    }
+    Page.clearExtractDebounce();
   };
 
   window.addEventListener(KB_CS_SUPERSEDE, disposeContentBoot, { once: true });
 
   csDisposers.onMessage = handleRemoteMessage;
   chrome.runtime.onMessage.addListener(csDisposers.onMessage);
-  globalThis.__KB_CONTENT_LISTENER = csDisposers.onMessage;
-  globalThis.__kbThrowIfRemoteAborted = throwIfRemoteAborted;
+  Page.setContentListener(csDisposers.onMessage);
+  Page.bindThrowIfRemoteAborted();
 
   // Soft URL poll instead of wrapping history.pushState (less fingerprintable).
   const pollUrlChange = () => {
     if (csDisposed) return;
     const id = conversationIdFromUrl();
-    if (id && id !== CS.lastScheduledCid) {
-      CS.lastScheduledCid = id;
+    if (id && id !== Page.lastScheduledCid()) {
+      Page.setLastScheduledCid(id);
       scheduleExtract();
     }
     const tid = setTimeout(pollUrlChange, gaussMs(5200, 1100, 2800, 9000));

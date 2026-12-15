@@ -3,6 +3,7 @@
  */
 import * as H from "../human/index.js";
 import { Effort, EventType } from "../shared/constants.js";
+import { throwIfRemoteAborted } from "../content/page_state.js";
 import {
   slugify,
   modelCoreTokens,
@@ -290,7 +291,7 @@ const capturePageDebugHtml = () =>
       const budget = H.gaussianDelay(2800, 600, 1600, 4500);
       const t0 = Date.now();
       while (!trig && Date.now() - t0 < budget) {
-        throwIfAborted();
+        throwIfRemoteAborted();
         await H.sleep(H.gaussianDelay(280, 70, 140, 520));
         trig = findModelTrigger();
       }
@@ -604,12 +605,6 @@ const capturePageDebugHtml = () =>
     }));
   };
 
-  const throwIfAborted = () => {
-    if (typeof globalThis.__kbThrowIfRemoteAborted === "function") {
-      globalThis.__kbThrowIfRemoteAborted();
-    }
-  };
-
   const openThinkingLevelIfNeeded = async (opts = {}) => {
     const debug = !!opts.debug;
     const pollMax = debug ? 2 : 10;
@@ -626,7 +621,7 @@ const capturePageDebugHtml = () =>
     // a submenu trigger. Clicking it when siblings exist (or instead of waiting
     // for them) hangs the picker. Never click Thinking; only poll for efforts.
     for (let i = 0; i < pollMax && !rows.length; i++) {
-      throwIfAborted();
+      throwIfRemoteAborted();
       rows = collectStrictEffortRows(allMenuItemsMerged());
       if (rows.length) break;
       await H.sleep(H.gaussianDelay(200, 40, 100, 350));
@@ -641,7 +636,7 @@ const capturePageDebugHtml = () =>
     let prevLen = -1;
     let streak = 0;
     for (let i = 0; i < loopMax; i++) {
-      throwIfAborted();
+      throwIfRemoteAborted();
       const rows = await openThinkingLevelIfNeeded(opts);
       if (rows.length) {
         if (rows.length === prevLen) {
@@ -677,7 +672,7 @@ const capturePageDebugHtml = () =>
   const probeModelHighEffort = async (model) => {
     const result = { high: false, restore_failed: false, seen: [] };
     try {
-      throwIfAborted();
+      throwIfRemoteAborted();
       await openPicker();
       let all = allMenuItemsMerged();
       let items = all.filter((i) => !i.locked && !isJunkChromeLabel(i.label));
@@ -732,7 +727,7 @@ const capturePageDebugHtml = () =>
       // Restore prior effort so we don't leave the account on High.
       let restored = false;
       for (let attempt = 0; attempt < 3 && !restored; attempt++) {
-        throwIfAborted();
+        throwIfRemoteAborted();
         if (!pickerIsOpen()) await openPicker();
         const rows = await waitEffortRowsStable();
         const prior = rows.find((i) => matchWantEffort(i, priorTok));
@@ -777,7 +772,7 @@ const capturePageDebugHtml = () =>
     // Retry until real model rows appear (effort-only overlay looks non-empty otherwise).
     const scrapeAttempts = debugMode ? 1 : 3;
     for (let attempt = 0; attempt < scrapeAttempts; attempt++) {
-      throwIfAborted();
+      throwIfRemoteAborted();
       if (attempt > 0) await closePickerIfOpen();
       await ping({ phase: "scrape", attempt });
       const scraped = await scrapePickerRaw({ debug: debugMode });
@@ -822,7 +817,7 @@ const capturePageDebugHtml = () =>
     }
     debug.probe_targets = probe_targets.map((m) => m.id || m.label);
     for (const m of probe_targets) {
-      throwIfAborted();
+      throwIfRemoteAborted();
       await ping({ phase: "probe", model: m.label });
       await H.sleep(H.gaussianDelay(180, 50, 90, 320));
       const probe = await probeModelHighEffort(m);
@@ -844,7 +839,7 @@ const capturePageDebugHtml = () =>
       const stillPrior = chipMatches(afterProbe, priorModelLabel);
       if (!stillPrior) {
         try {
-          throwIfAborted();
+          throwIfRemoteAborted();
           await ping({ phase: "restore_model", model: priorModelLabel, effort: priorEffort });
           await selectModelAndEffort(priorModelLabel, priorEffort);
           const restoredLabel = readActiveModelLabel();
@@ -883,7 +878,7 @@ const capturePageDebugHtml = () =>
     const want = slugify(model);
     const wantEffort = (effort || DEFAULT_EFFORT).toLowerCase();
     try {
-      throwIfAborted();
+      throwIfRemoteAborted();
       // Skip picker when chip already matches model + effort.
       // Trailing effort token is authoritative. Chip often omits the effort word for
       // medium — soft-skip only in that case (never soft-skip high/low/fast).
