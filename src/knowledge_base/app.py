@@ -65,12 +65,16 @@ class ExtRegisterRequest(BaseModel):
     account: str | None = None
     capabilities: list[Capability] | None = None
     conversation_ids: list[str] | None = None
+    inflight: int | None = None
+    max_inflight: int | None = None
 
 
 class ExtHeartbeatRequest(BaseModel):
     browser_id: str
     account: str | None = None
     conversation_ids: list[str] | None = None
+    inflight: int | None = None
+    max_inflight: int | None = None
 
 
 class ExtEventRequest(BaseModel):
@@ -188,6 +192,8 @@ def create_app(cfg: dict[str, Any] | None = None, *, fake_ollama: bool | None = 
             account=req.account,
             capabilities=req.capabilities,
             conversation_ids=req.conversation_ids,
+            inflight=req.inflight,
+            max_inflight=req.max_inflight,
         )
 
     @app.post("/ext/heartbeat")
@@ -196,6 +202,8 @@ def create_app(cfg: dict[str, Any] | None = None, *, fake_ollama: bool | None = 
             req.browser_id,
             account=req.account,
             conversation_ids=req.conversation_ids,
+            inflight=req.inflight,
+            max_inflight=req.max_inflight,
         )
 
     @app.get("/ext/browsers")

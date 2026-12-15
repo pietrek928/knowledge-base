@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import mimetypes
 import random
+import shutil
 import signal
+import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 import click
@@ -26,6 +31,139 @@ TERMINAL = TERMINAL_STATUSES
 _FAIL_STATUSES = frozenset(
     {CommandStatus.ERROR, CommandStatus.TIMEOUT, CommandStatus.CANCELLED}
 )
+
+# Total decoded image payload cap for query --image / --paste-clipboard-image.
+_MAX_IMAGES_BYTES = 10 * 1024 * 1024
+_IMAGE_MIME_BY_EXT = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+_ALLOWED_IMAGE_MIMES = frozenset(_IMAGE_MIME_BY_EXT.values())
+
+
+def _sniff_image_mime(data: bytes) -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return None
+
+
+def _mime_for_image_path(path: Path, data: bytes) -> str:
+    sniffed = _sniff_image_mime(data)
+    if sniffed:
+        return sniffed
+    by_ext = _IMAGE_MIME_BY_EXT.get(path.suffix.lower())
+    if by_ext:
+        return by_ext
+    guessed, _ = mimetypes.guess_type(str(path))
+    if guessed in _ALLOWED_IMAGE_MIMES:
+        return guessed
+    raise click.ClickException(
+        f"not a supported image (png/jpeg/webp/gif): {path}"
+    )
+
+
+def _load_image_file(path: Path) -> dict[str, str]:
+    if not path.is_file():
+        raise click.ClickException(f"image file not found: {path}")
+    data = path.read_bytes()
+    if not data:
+        raise click.ClickException(f"image file is empty: {path}")
+    mime = _mime_for_image_path(path, data)
+    return {
+        "mime": mime,
+        "data_base64": base64.b64encode(data).decode("ascii"),
+        "name": path.name,
+    }
+
+
+def _read_clipboard_image() -> dict[str, str]:
+    """Read an image from the OS clipboard (Linux: wl-paste / xclip)."""
+    attempts: list[tuple[list[str], str]] = []
+    if shutil.which("wl-paste"):
+        # Prefer typed targets when available.
+        for mime in ("image/png", "image/jpeg", "image/webp", "image/gif"):
+            attempts.append((["wl-paste", "--type", mime], mime))
+        attempts.append((["wl-paste"], ""))
+    if shutil.which("xclip"):
+        for mime in ("image/png", "image/jpeg", "image/webp", "image/gif"):
+            attempts.append(
+                (["xclip", "-selection", "clipboard", "-t", mime, "-o"], mime)
+            )
+    if not attempts:
+        raise click.ClickException(
+            "clipboard image requires wl-paste (Wayland) or xclip (X11); neither found"
+        )
+
+    last_err = "no image on clipboard"
+    for cmd, hint_mime in attempts:
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired) as err:
+            last_err = str(err)
+            continue
+        if proc.returncode != 0 or not proc.stdout:
+            err = (proc.stderr or b"").decode("utf-8", "replace").strip()
+            last_err = err or f"{cmd[0]} returned no image data"
+            continue
+        data = proc.stdout
+        mime = _sniff_image_mime(data) or (
+            hint_mime if hint_mime in _ALLOWED_IMAGE_MIMES else None
+        )
+        if not mime:
+            last_err = f"{cmd[0]} returned non-image clipboard data"
+            continue
+        ext = {
+            "image/png": "png",
+            "image/jpeg": "jpg",
+            "image/webp": "webp",
+            "image/gif": "gif",
+        }[mime]
+        return {
+            "mime": mime,
+            "data_base64": base64.b64encode(data).decode("ascii"),
+            "name": f"clipboard.{ext}",
+        }
+    raise click.ClickException(
+        f"no image on clipboard ({last_err})"
+    )
+
+
+def _collect_query_images(
+    image_paths: tuple[str, ...] | list[str] | None,
+    paste_clipboard_image: bool,
+) -> list[dict[str, str]]:
+    images: list[dict[str, str]] = []
+    for raw in image_paths or ():
+        images.append(_load_image_file(Path(raw).expanduser()))
+    if paste_clipboard_image:
+        images.append(_read_clipboard_image())
+    if not images:
+        return []
+    total = 0
+    for img in images:
+        raw_len = len(base64.b64decode(img["data_base64"], validate=False))
+        total += raw_len
+        if img["mime"] not in _ALLOWED_IMAGE_MIMES:
+            raise click.ClickException(f"unsupported image mime: {img['mime']}")
+    if total > _MAX_IMAGES_BYTES:
+        raise click.ClickException(
+            f"images total {total} bytes exceeds {_MAX_IMAGES_BYTES} byte cap"
+        )
+    return images
 
 
 def _gauss_sleep(mean: float, sigma: float, lo: float, hi: float) -> None:
@@ -230,6 +368,19 @@ def browsers_cmd(ctx: click.Context) -> None:
     default=False,
     help="Fail fast on DOM misses; attach live page HTML for agent inspection.",
 )
+@click.option(
+    "--image",
+    "image_paths",
+    multiple=True,
+    type=click.Path(path_type=str),
+    help="Attach an image file (png/jpeg/webp/gif). Repeatable.",
+)
+@click.option(
+    "--paste-clipboard-image",
+    is_flag=True,
+    default=False,
+    help="Attach the current OS clipboard image (Linux: wl-paste / xclip).",
+)
 @click.pass_context
 def query_cmd(
     ctx: click.Context,
@@ -241,6 +392,8 @@ def query_cmd(
     account: str | None,
     final_json: bool,
     debug: bool,
+    image_paths: tuple[str, ...],
+    paste_clipboard_image: bool,
 ) -> None:
     """Post a message in a Gemini thread and stream events until generation ends."""
     params: dict[str, Any] = {"text": text, "timeout_s": timeout_s}
@@ -256,6 +409,9 @@ def query_cmd(
         params["account"] = account
     if debug:
         params["debug"] = True
+    images = _collect_query_images(image_paths, paste_clipboard_image)
+    if images:
+        params["images"] = images
 
     with _client(ctx.obj["url"]) as client:
         cmd = _enqueue(client, CommandKind.QUERY, params)

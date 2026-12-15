@@ -3,7 +3,15 @@
   "name": "Gemini → Knowledge Base",
   "version": "0.3.18",
   "description": "Auto-save Gemini chats and run remote query/search commands via a local knowledge base.",
-  "permissions": ["storage", "alarms", "tabs", "scripting", "debugger"],
+  "permissions": [
+    "storage",
+    "alarms",
+    "tabs",
+    "scripting",
+    "debugger",
+    "clipboardWrite",
+    "clipboardRead"
+  ],
   "host_permissions": [
     "https://gemini.google.com/*",
     "http://127.0.0.1:9099/*",

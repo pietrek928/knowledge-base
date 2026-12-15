@@ -7,6 +7,8 @@ import {
   pickModelRow,
   isEffortOnlyLabel,
   isModelRowLabel,
+  isJunkChromeLabel,
+  normalizeModelLabel,
   modelsFromItems,
 } from "../src/models/chip.js";
 
@@ -85,6 +87,32 @@ assert(isModelRowLabel("Code & analysis 4 Argon"), "Argon is a model");
 assert(isModelRowLabel("Most complex work 4 Carbon"), "Carbon label is model-shaped");
 assert(isModelRowLabel("Unlock 4 Carbon"), "Unlock 4 Carbon is model-shaped (lock via isLocked)");
 
+// Live 2026-11 picker: Auto / Hydrogen / Neon / Carbon
+assert(normalizeModelLabel("Deeper analysis 4 NeonNew") === "Deeper analysis 4 Neon New", "NeonNew glue");
+assert(isModelRowLabel("Auto Adapts to your needs"), "Auto adapts is a model");
+assert(isModelRowLabel("Auto"), "bare Auto is a model");
+assert(isModelRowLabel("Everyday help 4 Hydrogen"), "Hydrogen is a model");
+assert(isModelRowLabel("Deeper analysis 4 NeonNew"), "NeonNew is a model after normalize");
+assert(isModelRowLabel("Deeper analysis 4 Neon New"), "Neon New is a model");
+assert(isModelRowLabel("Code & complex work 4 Carbon"), "Carbon complex work is a model");
+assert(!isJunkChromeLabel("Everyday help 4 Hydrogen"), "everyday help not junk");
+assert(isJunkChromeLabel("Help"), "Help chrome still junk");
+assert(chipMatches("Neon", "Deeper analysis 4 Neon New"), "Neon short chip");
+assert(chipMatches("neon", "Deeper analysis 4 NeonNew"), "neon vs NeonNew");
+assert(chipMatches("Hydrogen", "Everyday help 4 Hydrogen"), "Hydrogen chip");
+assert(chipMatches("Auto", "Auto Adapts to your needs"), "Auto chip");
+assert(
+  pickModelRow(
+    [
+      { label: "Auto Adapts to your needs", el: 1 },
+      { label: "Deeper analysis 4 Neon New", el: 2 },
+    ],
+    "neon",
+    "high"
+  )?.label === "Deeper analysis 4 Neon New",
+  "pickModelRow neon short"
+);
+
 // Raw scrape must not stamp shared Thinking High onto every model; no id "thinking"
 const rawScrape = modelsFromItems([
   { label: "Quick answers 3.5 Flash-Lite", locked: false },
@@ -116,5 +144,26 @@ assert(
   !rawScrape.some((m) => /carbon|unlock/i.test(m.id) && !m.locked),
   "locked Carbon/Unlock excluded from models"
 );
+
+const neonScrape = modelsFromItems([
+  { label: "Auto Adapts to your needs", locked: false },
+  { label: "Everyday help 4 Hydrogen", locked: false },
+  { label: "Deeper analysis 4 NeonNew", locked: false },
+  { label: "Code & complex work 4 Carbon", locked: true },
+  { label: "Thinking level", locked: false },
+  { label: "Low", locked: false },
+  { label: "Medium", locked: false },
+  { label: "High", locked: false },
+]);
+assert(neonScrape.find((m) => /^auto/i.test(m.id)), "Auto present");
+assert(neonScrape.find((m) => /hydrogen/i.test(m.id)), "Hydrogen present");
+const neon = neonScrape.find((m) => /neon/i.test(m.id));
+assert(neon, "Neon present");
+assert(/Neon New/i.test(neon.label), "Neon label unglued");
+assert(
+  JSON.stringify(neon.efforts) === JSON.stringify(["medium"]),
+  "Neon stays [medium] on raw scrape without probe"
+);
+assert(!neonScrape.some((m) => /carbon/i.test(m.id)), "locked Carbon excluded");
 
 console.log("test_model_chip_match ok");

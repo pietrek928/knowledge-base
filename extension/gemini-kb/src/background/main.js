@@ -36,6 +36,8 @@ const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const ALARM_NAME = "gemini_kb_weekly";
 const HEARTBEAT_ALARM = "gemini_kb_heartbeat";
 const CDP_CMD_TIMEOUT_MS = 5000;
+/** Concurrent remote commands (exclusive Gemini tabs) per extension instance. */
+const MAX_INFLIGHT = 2;
 
 /** Ephemeral SW mutables — single owner (not chrome.storage). */
 class SwRuntime {
@@ -44,12 +46,63 @@ class SwRuntime {
   pendingReloadForHash = false;
   remoteInFlight = 0;
   pollRunning = false;
-  commandBusy = false;
+  /** @type {Map<string, { tabId: number|null, honorQueryGap?: boolean }>} */
+  inFlight = new Map();
   lastBusyHeartbeatAt = 0;
   backoffUntil = 0;
   lastRegisterOk = null;
-  /** Set by cancel/timeout so in-flight CDP loops stop; cleared when a command starts. */
-  cdpAbort = false;
+  /** Command ids whose CDP must stop. Per-command — never a process-wide flag. */
+  cdpAborted = new Set();
+  /**
+   * Serialize findOrCreateTab + tabId bind. Without this, two reuse-path
+   * commands both see empty inFlightTabIds() while tabId is still null and
+   * can bind the same Gemini tab.
+   * @type {Promise<void>}
+   */
+  tabAcquireTail = Promise.resolve();
+
+  isBusy() {
+    return this.inFlight.size > 0;
+  }
+
+  /** Run fn exclusively vs other tab acquires (queues; does not drop errors). */
+  withTabAcquire(fn) {
+    const run = this.tabAcquireTail.then(() => fn());
+    this.tabAcquireTail = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  atCapacity() {
+    return this.inFlight.size >= MAX_INFLIGHT;
+  }
+
+  inFlightTabIds() {
+    const ids = new Set();
+    for (const meta of this.inFlight.values()) {
+      if (meta?.tabId != null) ids.add(meta.tabId);
+    }
+    return ids;
+  }
+
+  /** Command currently bound to this Gemini tab, if any. */
+  commandIdForTab(tabId) {
+    if (tabId == null) return null;
+    for (const [id, meta] of this.inFlight) {
+      if (meta?.tabId === tabId) return id;
+    }
+    return null;
+  }
+
+  abortCdp(commandId) {
+    if (commandId) this.cdpAborted.add(String(commandId));
+  }
+
+  isCdpAborted(commandId) {
+    return !!(commandId && this.cdpAborted.has(String(commandId)));
+  }
 
   beginRemote() {
     this.remoteInFlight += 1;
@@ -58,10 +111,6 @@ class SwRuntime {
   endRemote() {
     this.remoteInFlight = Math.max(0, this.remoteInFlight - 1);
     this.maybeReloadForHash();
-  }
-
-  setCdpAbort(v) {
-    this.cdpAbort = !!v;
   }
 
   maybeReloadForHash() {
@@ -200,13 +249,17 @@ const debuggerDetach = async (tabId) => {
   debuggerSessions.delete(tabId);
 };
 
-const assertCdpNotAborted = () => {
-  if (!SW.cdpAbort) return;
+const cdpCommandId = (tabId, commandId) =>
+  commandId || (tabId != null ? SW.commandIdForTab(tabId) : null);
+
+const assertCdpNotAborted = (commandId) => {
+  if (!SW.isCdpAborted(commandId)) return;
   throw Object.assign(new Error("cdp aborted"), { aborted: true });
 };
 
-const dbg = async (tabId, method, params) => {
-  assertCdpNotAborted();
+const dbg = async (tabId, method, params, commandId) => {
+  const cid = cdpCommandId(tabId, commandId);
+  assertCdpNotAborted(cid);
   let timer = null;
   try {
     return await Promise.race([
@@ -218,12 +271,16 @@ const dbg = async (tabId, method, params) => {
       }),
     ]);
   } catch (err) {
-    if (err?.cdpTimeout || err?.aborted) {
+    const aborted = !!(err?.aborted || SW.isCdpAborted(cid));
+    if (err?.cdpTimeout || aborted) {
       try {
         await debuggerDetach(tabId);
       } catch {
         /* ignore */
       }
+    }
+    if (aborted && !err?.aborted) {
+      throw Object.assign(err instanceof Error ? err : new Error("cdp aborted"), { aborted: true });
     }
     throw err;
   } finally {
@@ -231,124 +288,342 @@ const dbg = async (tabId, method, params) => {
   }
 };
 
-const trustedMovePath = async (tabId, path) => {
+const trustedMovePath = async (tabId, path, commandId) => {
+  const cid = cdpCommandId(tabId, commandId);
   for (const p of path || []) {
-    assertCdpNotAborted();
-    await dbg(tabId, "Input.dispatchMouseEvent", {
-      type: "mouseMoved",
-      x: p.x,
-      y: p.y,
-      button: "none",
-    });
+    assertCdpNotAborted(cid);
+    await dbg(
+      tabId,
+      "Input.dispatchMouseEvent",
+      {
+        type: "mouseMoved",
+        x: p.x,
+        y: p.y,
+        button: "none",
+      },
+      cid
+    );
     await sleep(gaussian(12, 4, 6, 28));
   }
 };
 
-const trustedClick = async (tabId, { path, x, y }) => {
-  assertCdpNotAborted();
+const trustedClick = async (tabId, { path, x, y }, commandId) => {
+  const cid = cdpCommandId(tabId, commandId);
+  assertCdpNotAborted(cid);
   if (!(await debuggerAttach(tabId))) return false;
-  if (path?.length) await trustedMovePath(tabId, path);
+  if (path?.length) await trustedMovePath(tabId, path, cid);
   await sleep(gaussian(50, 15, 30, 80));
-  assertCdpNotAborted();
-  await dbg(tabId, "Input.dispatchMouseEvent", {
-    type: "mousePressed",
-    x,
-    y,
-    button: "left",
-    clickCount: 1,
-  });
+  assertCdpNotAborted(cid);
+  await dbg(
+    tabId,
+    "Input.dispatchMouseEvent",
+    {
+      type: "mousePressed",
+      x,
+      y,
+      button: "left",
+      clickCount: 1,
+    },
+    cid
+  );
   await sleep(gaussian(70, 20, 40, 120));
-  assertCdpNotAborted();
-  await dbg(tabId, "Input.dispatchMouseEvent", {
-    type: "mouseReleased",
-    x,
-    y,
-    button: "left",
-    clickCount: 1,
-  });
+  assertCdpNotAborted(cid);
+  await dbg(
+    tabId,
+    "Input.dispatchMouseEvent",
+    {
+      type: "mouseReleased",
+      x,
+      y,
+      button: "left",
+      clickCount: 1,
+    },
+    cid
+  );
   return true;
 };
 
-const trustedType = async (tabId, { text, delays }) => {
-  assertCdpNotAborted();
+const trustedType = async (tabId, { text, delays }, commandId) => {
+  const cid = cdpCommandId(tabId, commandId);
+  assertCdpNotAborted(cid);
   if (!(await debuggerAttach(tabId))) return false;
   const chars = Array.from(String(text || ""));
   for (let i = 0; i < chars.length; i++) {
-    assertCdpNotAborted();
+    assertCdpNotAborted(cid);
     const ch = chars[i];
     const delay = (delays && delays[i]) || Math.round(gaussian(75, 25, 40, 140));
     if (ch === "\n" || ch === "\r") {
       // Bare Enter submits Gemini; insert a newline without sending.
-      await dbg(tabId, "Input.insertText", { text: "\n" });
+      await dbg(tabId, "Input.insertText", { text: "\n" }, cid);
     } else {
-      await dbg(tabId, "Input.dispatchKeyEvent", {
-        type: "keyDown",
-        text: ch,
-        unmodifiedText: ch,
-      });
+      await dbg(
+        tabId,
+        "Input.dispatchKeyEvent",
+        {
+          type: "keyDown",
+          text: ch,
+          unmodifiedText: ch,
+        },
+        cid
+      );
       await sleep(gaussian(40, 12, 25, 80));
-      assertCdpNotAborted();
-      await dbg(tabId, "Input.dispatchKeyEvent", {
-        type: "keyUp",
-        text: ch,
-        unmodifiedText: ch,
-      });
+      assertCdpNotAborted(cid);
+      await dbg(
+        tabId,
+        "Input.dispatchKeyEvent",
+        {
+          type: "keyUp",
+          text: ch,
+          unmodifiedText: ch,
+        },
+        cid
+      );
     }
     await sleep(delay);
   }
   return true;
 };
 
-/** Bulk insert (paste-like) via CDP — no per-key delays. */
-const trustedPaste = async (tabId, { text }) => {
-  assertCdpNotAborted();
+/** CDP modifiers bitfield: Alt=1, Ctrl=2, Meta=4, Shift=8. */
+const cdpModifiers = (meta = {}) => {
+  let m = 0;
+  if (meta.altKey) m |= 1;
+  if (meta.ctrlKey) m |= 2;
+  if (meta.metaKey) m |= 4;
+  if (meta.shiftKey) m |= 8;
+  return m;
+};
+
+const normalizeImageB64 = (data_base64, mimeHint) => {
+  const type = String(mimeHint || "image/png").split(";")[0].trim() || "image/png";
+  let b64 = String(data_base64 || "").replace(/\s+/g, "");
+  const dataUrl = /^data:([^;,]+)?(;base64)?,(.+)$/i.exec(b64);
+  if (dataUrl) b64 = dataUrl[3] || "";
+  return { type, b64 };
+};
+
+/**
+ * Attach an image to Gemini's composer without opening the file picker.
+ * Prefer DataTransfer drop (Angular often listens for drop); then clipboard + paste/Ctrl+V.
+ */
+const attachComposerImage = async (tabId, { mime, data_base64, name }) => {
+  const { type, b64 } = normalizeImageB64(data_base64, mime);
+  if (!b64) throw new Error("image paste missing data_base64");
+  if (!chrome.scripting?.executeScript) {
+    throw new Error("chrome.scripting.executeScript unavailable for image attach");
+  }
+  const fileName = String(name || `paste.${type.split("/")[1] || "png"}`).slice(0, 80);
+  const [{ result } = {}] = await chrome.scripting.executeScript({
+    target: { tabId },
+    world: "ISOLATED",
+    func: async (imageMime, imageB64, imageName) => {
+      const decode = () => {
+        const bin = atob(imageB64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return bytes;
+      };
+      try {
+        const bytes = decode();
+        if (!bytes.length) throw new Error("decoded image is empty");
+        const blob = new Blob([bytes], { type: imageMime });
+        const file = new File([blob], imageName, { type: imageMime });
+
+        const composer =
+          document.activeElement?.isContentEditable
+            ? document.activeElement
+            : document.querySelector(
+                'div[contenteditable="true"][aria-label*="prompt" i], rich-textarea div[contenteditable="true"], div[contenteditable="true"], textarea'
+              );
+        const shell =
+          composer?.closest?.(
+            'form, [class*="input-area" i], [class*="composer" i], [class*="prompt" i], rich-textarea, .text-input-field, .input-area'
+          ) ||
+          composer?.parentElement ||
+          composer;
+
+        const fireDrop = (target) => {
+          if (!target) return false;
+          const dt = new DataTransfer();
+          dt.items.add(file);
+          const opts = { bubbles: true, cancelable: true, dataTransfer: dt };
+          for (const typeName of ["dragenter", "dragover", "drop"]) {
+            target.dispatchEvent(new DragEvent(typeName, opts));
+          }
+          return true;
+        };
+
+        try {
+          composer?.focus?.();
+        } catch {
+          /* ignore */
+        }
+
+        let dropped = fireDrop(composer) || fireDrop(shell);
+        // Hidden file input fallback (still no file-picker UI click).
+        if (!dropped) {
+          const input =
+            shell?.querySelector?.('input[type="file"][accept*="image" i]') ||
+            document.querySelector('input[type="file"][accept*="image" i]') ||
+            shell?.querySelector?.('input[type="file"]') ||
+            null;
+          if (input) {
+            const dt = new DataTransfer();
+            dt.items.add(file);
+            input.files = dt.files;
+            input.dispatchEvent(new Event("input", { bubbles: true }));
+            input.dispatchEvent(new Event("change", { bubbles: true }));
+            dropped = true;
+          }
+        }
+
+        // Also seed system clipboard for Ctrl+V / execCommand paste.
+        let clipboardOk = false;
+        try {
+          await navigator.clipboard.write([
+            new ClipboardItem({ [imageMime]: Promise.resolve(blob) }),
+          ]);
+          clipboardOk = true;
+        } catch (err) {
+          clipboardOk = false;
+        }
+
+        let pasted = false;
+        if (clipboardOk) {
+          try {
+            pasted = !!document.execCommand("paste");
+          } catch {
+            pasted = false;
+          }
+        }
+
+        return {
+          ok: dropped || pasted || clipboardOk,
+          dropped,
+          pasted,
+          clipboardOk,
+          bytes: bytes.length,
+          mime: imageMime,
+        };
+      } catch (err) {
+        return { ok: false, error: String(err?.message ?? err) };
+      }
+    },
+    args: [type, b64, fileName],
+  });
+  if (!result?.ok) {
+    throw new Error(result?.error || "image attach failed");
+  }
+  return result;
+};
+
+/** Bulk insert (paste-like) via CDP — text uses insertText; images use drop/clipboard attach. */
+const trustedPaste = async (tabId, msg, commandId) => {
+  const cid = cdpCommandId(tabId, commandId);
+  assertCdpNotAborted(cid);
+  const image = msg?.image;
+  if (image && (image.data_base64 || image.dataBase64)) {
+    const mime = image.mime || image.contentType || "image/png";
+    const data_base64 = image.data_base64 || image.dataBase64;
+    const name = image.name || "";
+    const attach = await attachComposerImage(tabId, { mime, data_base64, name });
+    await sleep(gaussian(160, 45, 80, 300));
+    assertCdpNotAborted(cid);
+    // If drop/execCommand already pasted, skip Ctrl+V; otherwise try trusted Ctrl+V.
+    if (attach?.dropped || attach?.pasted) return true;
+    let isMac = false;
+    try {
+      const info = await chrome.runtime.getPlatformInfo();
+      isMac = info?.os === "mac";
+    } catch {
+      /* platform unknown — keep non-mac modifiers */
+    }
+    return trustedKey(
+      tabId,
+      {
+        key: "v",
+        code: "KeyV",
+        keyCode: 86,
+        text: "",
+        ctrlKey: !isMac,
+        metaKey: isMac,
+      },
+      cid
+    );
+  }
   if (!(await debuggerAttach(tabId))) return false;
-  const chunk = String(text || "");
+  const chunk = String(msg?.text || "");
   if (!chunk) return true;
-  await dbg(tabId, "Input.insertText", { text: chunk });
+  await dbg(tabId, "Input.insertText", { text: chunk }, cid);
   return true;
 };
 
-const trustedKey = async (tabId, meta) => {
-  assertCdpNotAborted();
+const trustedKey = async (tabId, meta, commandId) => {
+  const cid = cdpCommandId(tabId, commandId);
+  assertCdpNotAborted(cid);
   if (!(await debuggerAttach(tabId))) return false;
   const key = meta.key || "Enter";
   const code = meta.code || key;
-  const keyCode = meta.keyCode || (key === "Enter" ? 13 : key === "Escape" ? 27 : 0);
-  await dbg(tabId, "Input.dispatchKeyEvent", {
-    type: "keyDown",
+  const keyCode =
+    meta.keyCode ||
+    (key === "Enter" ? 13 : key === "Escape" ? 27 : key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
+  const modifiers = cdpModifiers(meta);
+  const hasMod = modifiers !== 0;
+  const payloadBase = {
     key,
     code,
     windowsVirtualKeyCode: keyCode,
     nativeVirtualKeyCode: keyCode,
-    text: meta.text || (key === "Enter" ? "\r" : undefined),
-  });
+    modifiers,
+    // Avoid inserting a literal "v" when Ctrl/Meta is held for paste.
+    text: hasMod ? "" : meta.text || (key === "Enter" ? "\r" : undefined),
+    unmodifiedText: hasMod ? "" : meta.text || (key === "Enter" ? "\r" : undefined),
+  };
+  await dbg(
+    tabId,
+    "Input.dispatchKeyEvent",
+    {
+      type: "keyDown",
+      ...payloadBase,
+    },
+    cid
+  );
   await sleep(gaussian(50, 15, 30, 90));
-  assertCdpNotAborted();
-  await dbg(tabId, "Input.dispatchKeyEvent", {
-    type: "keyUp",
-    key,
-    code,
-    windowsVirtualKeyCode: keyCode,
-    nativeVirtualKeyCode: keyCode,
-  });
+  assertCdpNotAborted(cid);
+  await dbg(
+    tabId,
+    "Input.dispatchKeyEvent",
+    {
+      type: "keyUp",
+      ...payloadBase,
+      text: undefined,
+      unmodifiedText: undefined,
+    },
+    cid
+  );
   return true;
 };
 
-const trustedWheel = async (tabId, { deltaY, x, y, steps }) => {
-  assertCdpNotAborted();
+const trustedWheel = async (tabId, { deltaY, x, y, steps }, commandId) => {
+  const cid = cdpCommandId(tabId, commandId);
+  assertCdpNotAborted(cid);
   if (!(await debuggerAttach(tabId))) return false;
   const n = Math.max(1, steps || 6);
   const step = (deltaY || 0) / n;
   for (let i = 0; i < n; i++) {
-    assertCdpNotAborted();
-    await dbg(tabId, "Input.dispatchMouseEvent", {
-      type: "mouseWheel",
-      x: x || 400,
-      y: y || 400,
-      deltaX: 0,
-      deltaY: step + gaussian(0, 2, -4, 4),
-    });
+    assertCdpNotAborted(cid);
+    await dbg(
+      tabId,
+      "Input.dispatchMouseEvent",
+      {
+        type: "mouseWheel",
+        x: x || 400,
+        y: y || 400,
+        deltaX: 0,
+        deltaY: step + gaussian(0, 2, -4, 4),
+      },
+      cid
+    );
     await sleep(gaussian(40, 12, 16, 80));
   }
   return true;
@@ -360,7 +635,8 @@ const handleTrustedInput = async (tabId, msg) => {
     await debuggerDetach(tabId);
     return { ok: true };
   }
-  if (SW.cdpAbort) return { ok: false, aborted: true };
+  const commandId = msg.commandId || SW.commandIdForTab(tabId);
+  if (SW.isCdpAborted(commandId)) return { ok: false, aborted: true };
   const state = await getState();
   // TYPE/PASTE/KEY always use CDP: synthetic InputEvent does not stick in
   // Gemini's Angular contenteditable, and submit Enter must be trusted.
@@ -377,19 +653,19 @@ const handleTrustedInput = async (tabId, msg) => {
   try {
     switch (msg.action) {
       case TrustedAction.CLICK:
-        return { ok: await trustedClick(tabId, msg) };
+        return { ok: await trustedClick(tabId, msg, commandId) };
       case TrustedAction.MOVE:
         if (!(await debuggerAttach(tabId))) return { ok: false };
-        await trustedMovePath(tabId, msg.path || []);
+        await trustedMovePath(tabId, msg.path || [], commandId);
         return { ok: true };
       case TrustedAction.TYPE:
-        return { ok: await trustedType(tabId, msg) };
+        return { ok: await trustedType(tabId, msg, commandId) };
       case TrustedAction.PASTE:
-        return { ok: await trustedPaste(tabId, msg) };
+        return { ok: await trustedPaste(tabId, msg, commandId) };
       case TrustedAction.KEY:
-        return { ok: await trustedKey(tabId, msg) };
+        return { ok: await trustedKey(tabId, msg, commandId) };
       case TrustedAction.WHEEL:
-        return { ok: await trustedWheel(tabId, msg) };
+        return { ok: await trustedWheel(tabId, msg, commandId) };
       default:
         return { ok: false, error: `unknown action ${msg.action}` };
     }
@@ -560,7 +836,6 @@ const weeklySweep = async () => {
     try {
       const opened = await findOrCreateTab(chat.id, { forNew: false });
       const tab = opened.tab;
-      await activateTab(tab);
       await sleep(gaussian(4000, 800, 2500, 6000));
       try {
         await waitTabReady(tab.id);
@@ -598,6 +873,8 @@ const registerOrHeartbeat = async () => {
     account: state.account || null,
     conversation_ids,
     capabilities: [...CAPABILITIES],
+    inflight: SW.inFlight.size,
+    max_inflight: MAX_INFLIGHT,
   };
   try {
     const res = await kbFetch("/ext/register", { method: "POST", body: JSON.stringify(body) });
@@ -645,8 +922,20 @@ const postEvent = async (commandId, type, payload) => {
   }
 };
 
-const activateTab = async (tab) => {
-  // Gemini UI / contenteditable often stalls in background tabs; bring to front.
+/** Activate tab inside its window only — does not steal OS/window focus. */
+const ensureTabActive = async (tab) => {
+  if (!tab?.id) return tab;
+  try {
+    const updated = await chrome.tabs.update(tab.id, { active: true });
+    return updated || tab;
+  } catch (err) {
+    logWarn("ensureTabActive failed", String(err?.message ?? err));
+    return tab;
+  }
+};
+
+/** Window focused + tab active (compose/submit); prefer ensureTabActive otherwise. */
+const stealOsFocus = async (tab) => {
   if (!tab?.id) return tab;
   try {
     if (tab.windowId != null) {
@@ -655,44 +944,49 @@ const activateTab = async (tab) => {
     const updated = await chrome.tabs.update(tab.id, { active: true });
     return updated || tab;
   } catch (err) {
-    logWarn("activateTab failed", String(err?.message ?? err));
+    logWarn("stealOsFocus failed", String(err?.message ?? err));
     return tab;
   }
 };
 
-const findOrCreateTab = async (conversationId, { forNew } = {}) => {
+const findOrCreateTab = async (conversationId, { forNew, excludeTabIds } = {}) => {
+  const excluded =
+    excludeTabIds instanceof Set ? excludeTabIds : new Set(excludeTabIds || []);
   const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
   if (conversationId) {
     const want = conversationId.toLowerCase();
     for (const t of tabs) {
+      if (t.id != null && excluded.has(t.id)) continue;
       if (String(t.url || "").toLowerCase().includes(`/app/${want}`)) {
-        return { tab: await activateTab(t), created: false };
+        return { tab: await ensureTabActive(t), created: false };
       }
     }
+    // Matching tab busy / missing — open conversation in a new tab (do not steal in-flight).
     const tab = await chrome.tabs.create({
       url: `https://gemini.google.com/app/${want}`,
       active: true,
     });
-    return { tab: await activateTab(tab), created: true };
+    return { tab: await ensureTabActive(tab), created: true };
   }
   if (forNew) {
     const tab = await chrome.tabs.create({
       url: "https://gemini.google.com/app",
       active: true,
     });
-    return { tab: await activateTab(tab), created: true };
+    return { tab: await ensureTabActive(tab), created: true };
   }
-  // reuse any gemini app tab
+  // reuse any free gemini app tab
   for (const t of tabs) {
+    if (t.id != null && excluded.has(t.id)) continue;
     if (/gemini\.google\.com\/app/i.test(t.url || "")) {
-      return { tab: await activateTab(t), created: false };
+      return { tab: await ensureTabActive(t), created: false };
     }
   }
   const tab = await chrome.tabs.create({
     url: "https://gemini.google.com/app",
     active: true,
   });
-  return { tab: await activateTab(tab), created: true };
+  return { tab: await ensureTabActive(tab), created: true };
 };
 
 const injectContentScripts = async (tabId) => {
@@ -830,26 +1124,43 @@ const assertRemoteAllowed = async (commandId) => {
   return true;
 };
 
-const paceBeforeRemote = async (kind) => {
-  const state = await getState();
-  if (kind === CommandKind.QUERY) {
-    const until = Math.max(state.nextQueryAfter || 0, state.lastQueryAt || 0);
-    const wait = until - Date.now();
-    if (wait > 0) {
-      log("pacing before query", Math.round(wait / 1000), "s");
-      await sleepGauss(wait, wait * 0.08, wait * 0.85, wait * 1.15);
-    }
+const paceBeforeRemote = async (kind, meta) => {
+  if (kind !== CommandKind.QUERY) {
+    await sleepGauss(800, 250, 400, 1600);
     return;
   }
-  await sleepGauss(800, 250, 400, 1600);
+  // honorQueryGap is fixed at claim time (inFlight was 0→1). A second slot
+  // must not stall on the shared nextQueryAfter, even if it is claimed
+  // before the first command reaches this wait.
+  if (!meta?.honorQueryGap) {
+    log("parallel query; skip shared reading gap", "inflight", SW.inFlight.size);
+    await sleepGauss(450, 120, 200, 900);
+    return;
+  }
+  const state = await getState();
+  const until = Math.max(state.nextQueryAfter || 0, state.lastQueryAt || 0);
+  const wait = until - Date.now();
+  if (wait > 0) {
+    log("pacing before query", Math.round(wait / 1000), "s");
+    await sleepGauss(wait, wait * 0.08, wait * 0.85, wait * 1.15);
+  }
 };
 
 /** Open/reuse Gemini tab; forNew creates /app (content ensureNewChat clears remounted threads). */
 const openGeminiTabForCommand = async (params, kind, commandId) => {
   const forNew = kind === CommandKind.QUERY && !params.conversation_id;
-  const opened = await findOrCreateTab(params.conversation_id || null, { forNew });
-  let tab = opened.tab;
-  const created = opened.created;
+  // Bind tabId inside the acquire lock so a peer's exclude set sees it.
+  const { tab: openedTab, created } = await SW.withTabAcquire(async () => {
+    const excludeTabIds = SW.inFlightTabIds();
+    const opened = await findOrCreateTab(params.conversation_id || null, {
+      forNew,
+      excludeTabIds,
+    });
+    const meta = SW.inFlight.get(commandId);
+    if (meta && opened.tab?.id != null) meta.tabId = opened.tab.id;
+    return opened;
+  });
+  let tab = openedTab;
   const isGeminiApp = (u) => /gemini\.google\.com\/app/i.test(u || "");
   if (!isGeminiApp(tab.url)) {
     for (let i = 0; i < 15; i++) {
@@ -903,10 +1214,9 @@ const runRemoteCommand = async (cmd) => {
   SW.beginRemote();
   try {
   if (!(await assertRemoteAllowed(commandId))) return;
-  await paceBeforeRemote(kind);
+  await paceBeforeRemote(kind, SW.inFlight.get(commandId));
 
   let tab = null;
-  SW.setCdpAbort(false);
   try {
     await postEvent(commandId, EventType.RUNNING, { kind });
     ({ tab } = await openGeminiTabForCommand(params, kind, commandId));
@@ -929,18 +1239,21 @@ const runRemoteCommand = async (cmd) => {
 
     const signalContentCancel = async (reason) => {
       aborted = true;
-      SW.setCdpAbort(true);
+      // Abort CDP for this command only. Other in-flight slots keep their sessions.
+      SW.abortCdp(commandId);
       try {
-        await debuggerDetach(tab.id);
+        if (tab?.id) await debuggerDetach(tab.id);
       } catch {
         /* ignore */
       }
       try {
-        await chrome.tabs.sendMessage(tab.id, {
-          type: MsgType.REMOTE_CANCEL,
-          commandId,
-          reason: reason || "cancelled",
-        });
+        if (tab?.id) {
+          await chrome.tabs.sendMessage(tab.id, {
+            type: MsgType.REMOTE_CANCEL,
+            commandId,
+            reason: reason || "cancelled",
+          });
+        }
       } catch {
         /* content may already be gone */
       }
@@ -1157,26 +1470,34 @@ const runRemoteCommand = async (cmd) => {
   }
 };
 
+const maybeBusyHeartbeat = async () => {
+  if (!SW.isBusy()) return;
+  if (Date.now() - SW.lastBusyHeartbeatAt <= gaussian(15_000, 3_000, 10_000, 22_000)) {
+    return;
+  }
+  SW.lastBusyHeartbeatAt = Date.now();
+  try {
+    await registerOrHeartbeat();
+  } catch {
+    /* soft */
+  }
+};
+
 const pollLoop = async () => {
   if (SW.pollRunning) return;
   SW.pollRunning = true;
   log("poll loop started");
   try {
     while (true) {
-      if (SW.commandBusy) {
-        // Poll is skipped while busy; refresh last_seen so broker TTL (60s) does not
-        // drop browsers[] during long query/pacing (heartbeat alarm alone can miss).
-        if (Date.now() - SW.lastBusyHeartbeatAt > gaussian(15_000, 3_000, 10_000, 22_000)) {
-          SW.lastBusyHeartbeatAt = Date.now();
-          try {
-            await registerOrHeartbeat();
-          } catch {
-            /* soft */
-          }
-        }
+      // At capacity: skip claim; refresh last_seen so broker TTL (60s) does not
+      // drop browsers[] during long query/pacing (heartbeat alarm alone can miss).
+      if (SW.atCapacity()) {
+        await maybeBusyHeartbeat();
         await sleepGauss(520, 120, 280, 900);
         continue;
       }
+      // Under capacity but still running: keep last_seen fresh between polls.
+      await maybeBusyHeartbeat();
       if (Date.now() < SW.backoffUntil) {
         await sleepGauss(2100, 450, 1200, 3500);
         continue;
@@ -1209,16 +1530,32 @@ const pollLoop = async () => {
       }
       const cmd = await res.json();
       if (!cmd || !cmd.id) continue;
+      // Broker already claimed — always run (do not orphan even if we raced to capacity).
       log("claimed command", cmd.kind, cmd.id?.slice?.(0, 8) || cmd.id);
-      SW.commandBusy = true;
+      // Serial query (nothing else claimed) keeps the reading gap. A second
+      // slot skips it — decided here, before either command awaits pacing.
+      const honorQueryGap = cmd.kind === CommandKind.QUERY && SW.inFlight.size === 0;
+      SW.inFlight.set(cmd.id, { tabId: null, honorQueryGap });
       SW.lastBusyHeartbeatAt = Date.now();
-      try {
-        await runRemoteCommand(cmd);
-      } finally {
-        SW.commandBusy = false;
-        // serialize: jitter after each command
-        await sleepGauss(600, 150, 300, 1200);
-      }
+      // Tracked promise — do not serialize the entire poll loop on one await.
+      const runP = runRemoteCommand(cmd)
+        .catch((err) => {
+          logWarn(
+            "runRemoteCommand failed",
+            cmd.id?.slice?.(0, 8) || cmd.id,
+            String(err?.message ?? err)
+          );
+        })
+        .finally(async () => {
+          // Free the slot as soon as the command settles (cancel included).
+          // Leave cdpAborted set for this id so a late trusted-input turn
+          // cannot resume CDP after the slot is gone. New ids are unaffected.
+          SW.inFlight.delete(cmd.id);
+          await sleepGauss(600, 150, 300, 1200);
+        });
+      void runP;
+      // Brief yield so a second slot can claim without spinning hot.
+      await sleepGauss(180, 50, 80, 350);
     }
   } finally {
     SW.pollRunning = false;
@@ -1266,13 +1603,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       case MsgType.FOCUS_TAB: {
-        // Gemini often will not start generation until the tab/window is focused.
+        // stealOsFocus (default false): window+tab. Otherwise tab-active only.
         const tab = sender.tab;
         if (!tab?.id) {
           sendResponse({ ok: false, error: "no tab" });
           return;
         }
-        await activateTab(tab);
+        if (msg.stealOsFocus) {
+          await stealOsFocus(tab);
+        } else {
+          await ensureTabActive(tab);
+        }
         sendResponse({ ok: true });
         return;
       }
@@ -1316,7 +1657,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await setState(patch);
         // Turning trusted input off: drop debugger sessions unless a command is mid-flight
         // (TYPE/PASTE still need CDP; detaching mid-command breaks compose).
-        if (patch.trustedInput === false && !SW.commandBusy) {
+        if (patch.trustedInput === false && !SW.isBusy()) {
           for (const tabId of [...debuggerSessions]) {
             await debuggerDetach(tabId);
           }

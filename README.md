@@ -121,14 +121,22 @@ uv run kb-cli conversations        # cached gemini/* threads (logical path + sto
 uv run kb-cli page-html -o /tmp/gemini.html
 uv run kb-cli page-html --selector 'button[aria-label*="model" i]'
 # Exact unlocked label from list-models (do not invent :high unless listed):
-uv run kb-cli query "explain batch_size" --model 'Code & analysis 4 Argon'
+# Smokes/keepalive: prefer Auto (else Everyday help 4 Hydrogen). Never Carbon.
+uv run kb-cli query "pong" --model 'Auto' --timeout 180 --final-json
+# Real reviews: Deeper analysis 4 Neon; :high only when that row’s efforts includes high
+uv run kb-cli query "explain batch_size" --model 'Deeper analysis 4 Neon'
 uv run kb-cli query "follow-up" --conversation-id <id> --timeout 420 --final-json
+# Images (optional, repeatable path and/or clipboard paste):
+uv run kb-cli query "describe this" --model 'Auto' --image /path/to/a.png --image /path/to/b.png
+uv run kb-cli query "describe clipboard image" --model 'Auto' --paste-clipboard-image
 uv run kb-cli search -q Parallel --source cache --source gemini-live
 uv run kb-cli search --conversation-id <id> -q batch_size --source cache
 ```
 
-- **`query`**: opens/reuses a Gemini tab, optionally selects model/effort, types with humanized timing (long text: short prefix + paste), waits for generation, streams **NDJSON events** (one JSON object per line), and **ingests** the thread. Use `--final-json` for a single terminal command blob (scripts/`json.load`). Ctrl+C / SIGINT / SIGTERM cancel the command, abort in-flight extension work, and clear browser `busy`. Late `done` cannot overwrite `cancelled`/`timeout`. If the chip does not match the requested model, `model_changed` is set.
-- **`list-models`**: unlocked picker rows only. Per-model `efforts` start from an embedded token or `["medium"]`, then may gain `high` only after an **Argon-only** picker probe proves an unlocked High row (probe restores the prior model afterward). Top-level `thinking_levels` / `debug.effort_levels_seen` are scrape hints — **not** permission to pass `:high`. Locked/paywall rows appear under `locked` — do not query them (e.g. Carbon unlock).
+Picker labels change; always re-run `list-models` before hard-coding a SKU. Typical 2026-11 set: **Auto** (fast default / smokes), **Everyday help 4 Hydrogen**, **Deeper analysis 4 Neon** (reviews; replaces Argon), **Code & complex work 4 Carbon** (often locked Ultra — never for smokes).
+
+- **`query`**: opens/reuses a Gemini tab, optionally selects model/effort, types with humanized timing (long text: short prefix + paste), waits for generation, streams **NDJSON events** (one JSON object per line), and **ingests** the thread. Use `--final-json` for a single terminal command blob (scripts/`json.load`). Attach images with `--image PATH` (repeatable) and/or `--paste-clipboard-image`. Ctrl+C / SIGINT / SIGTERM cancel the command, abort in-flight extension work, and clear browser `busy`. Late `done` cannot overwrite `cancelled`/`timeout`. If the chip does not match the requested model, `model_changed` is set.
+- **`list-models`**: unlocked picker rows only. Per-model `efforts` start from an embedded token or `["medium"]`, then may gain `high` only after a **Neon-only** picker probe proves an unlocked High row (probe restores the prior model afterward; was Argon-only). Top-level `thinking_levels` / `debug.effort_levels_seen` are scrape hints — **not** permission to pass `:high`. Do not invent Extra High / xhigh unless a probe documents it. Locked/paywall rows appear under `locked` — do not query them (e.g. Carbon unlock).
 - **`conversations`**: lists cached `gemini/` docs. Logical `path` is `gemini/{id}.md`; on disk under `data_dir` as `content/{path}.json` (e.g. `~/.kb/content/gemini/{id}.md.json`) — not a file in the repo cwd.
 - **`search`**: without `--conversation-id` returns conversation hits; with it, message hits. `--source cache` reads the KB store; `gemini-live` fans out to connected browsers. Hits include `store_path` hints.
 - **`page-html`**: dumps live chat HTML for debugging (default = `user-query`/`model-response` turns; `--selector` for chrome/picker; optional `--max-chars` ceiling; `-o` to write the body to a file).
@@ -179,17 +187,26 @@ This KB sends `options.num_thread` on every `/api/embed` call (default: logical 
 
 ## systemd (user)
 
-Unit: [`deploy/knowledge-base.service`](deploy/knowledge-base.service) — `kb serve` on `127.0.0.1:9099`.
+**This install runs `kb serve` via systemd**, not a manual foreground process.
+
+Unit: [`deploy/knowledge-base.service`](deploy/knowledge-base.service) — Granian on `127.0.0.1:9099` (`knowledge-base.service`).
 
 ```bash
+# Everyday ops (preferred)
+systemctl --user status knowledge-base.service
+systemctl --user restart knowledge-base.service
+journalctl --user -u knowledge-base.service -f
+
+# First-time install
 mkdir -p ~/.config/systemd/user
 cp deploy/knowledge-base.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now knowledge-base.service
 # Optional: keep the user manager after logout (boot-start without a GUI session)
 loginctl enable-linger "$USER"
-systemctl --user status knowledge-base.service
 ```
+
+Do **not** also run `uv run kb serve` while the unit is active — two listeners on `:9099` flap extension `browsers[]`.
 
 ## Config
 

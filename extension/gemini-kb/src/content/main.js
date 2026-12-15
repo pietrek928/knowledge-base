@@ -30,12 +30,15 @@ const CS = (globalThis.__KB_CS_STATE ||= {
   generation: 0,
   remoteAborted: false,
   remoteActive: false,
+  remoteCommandId: null,
   extracting: false,
   batchexecuteReqId: 100000 + Math.floor(Math.random() * 9000),
   debounceTimer: null,
   lastAttemptAt: 0,
   lastScheduledCid: null,
 });
+// Same-hash reinject keeps the old bag; add fields introduced after it was created.
+if (!Object.prototype.hasOwnProperty.call(CS, "remoteCommandId")) CS.remoteCommandId = null;
 
 const isRemoteAborted = () => !!CS.remoteAborted;
 const setRemoteAborted = (v) => {
@@ -229,9 +232,105 @@ const tableToMarkdown = (table) => {
   return lines.join("\n");
 };
 
+const imgPixelArea = (img) => {
+  const w =
+    Number(img.naturalWidth) ||
+    Number(img.getAttribute("width")) ||
+    img.width ||
+    img.getBoundingClientRect?.().width ||
+    0;
+  const h =
+    Number(img.naturalHeight) ||
+    Number(img.getAttribute("height")) ||
+    img.height ||
+    img.getBoundingClientRect?.().height ||
+    0;
+  return Math.max(0, w) * Math.max(0, h);
+};
+
+/** Any non-empty img src / data-src (includes SVG). */
+const isImgSrc = (src) => !!(src && String(src).trim());
+
+/** Composer attach chips: skip SVG icons / empty src so paste-wait is not fooled. */
+const isComposerPreviewSrc = (src) =>
+  !!(
+    src &&
+    !/^data:image\/svg/i.test(src) &&
+    !/\.svg(\?|#|$)/i.test(src)
+  );
+
+/** All img nodes under (or equal to) node, document order. */
+const collectImgEls = (node) => {
+  const out = [];
+  if (!node) return out;
+  if (node.tagName?.toLowerCase?.() === "img") out.push(node);
+  if (node.querySelectorAll) out.push(...node.querySelectorAll("img"));
+  return out;
+};
+
+/** Best-effort: expand show-more near images so src/thumbnails are available. */
+const expandShowMoreNearImages = (root) => {
+  if (!root?.querySelectorAll) return;
+  const buttons = [
+    ...root.querySelectorAll(
+      'button, [role="button"], a[aria-label], span[role="button"]'
+    ),
+  ];
+  for (const btn of buttons) {
+    const label = `${btn.getAttribute("aria-label") || ""} ${btn.textContent || ""}`.trim();
+    if (!/show more|see more|expand|view (full|original)|full image/i.test(label)) continue;
+    // Only click if an image is nearby in the same card subtree.
+    const scope = btn.closest("user-query, model-response, message-content, .response-content") || root;
+    if (!scope.querySelector("img")) continue;
+    try {
+      btn.click();
+    } catch {
+      /* ignore */
+    }
+  }
+};
+
 const enrichStructuredContent = (root) => {
   // Build LLM-friendly text for code / tables / images that innerText alone mangles.
+  // Emit every <img> (including SVG src) and inline <svg>; do not collapse to largest.
   const parts = [];
+  const seenImg = new Set();
+  const pushImgMd = (img) => {
+    if (!img) return;
+    const alt = (img.getAttribute("alt") || "image").replace(/\s+/g, " ").trim();
+    const src = img.getAttribute("src") || img.getAttribute("data-src") || "";
+    if (src && isImgSrc(src)) {
+      const key = `img:${src}`;
+      if (seenImg.has(key)) return;
+      seenImg.add(key);
+      parts.push(`![${alt}](${src})`);
+    } else if (alt && !/^(image|img)$/i.test(alt)) {
+      parts.push(`[image: ${alt}]`);
+    } else {
+      parts.push("[image]");
+    }
+  };
+  const pushInlineSvg = (el) => {
+    if (!el) return;
+    const alt = (
+      el.getAttribute("aria-label") ||
+      el.getAttribute("title") ||
+      "svg"
+    )
+      .replace(/\s+/g, " ")
+      .trim();
+    const markup = String(el.outerHTML || "").trim();
+    if (!markup) {
+      parts.push(`[image: ${alt}]`);
+      return;
+    }
+    const key = `svg:${markup.slice(0, 240)}`;
+    if (seenImg.has(key)) return;
+    seenImg.add(key);
+    // data URL so ingest/markdown keep a real image reference (includes SVG).
+    const dataUrl = `data:image/svg+xml;utf8,${encodeURIComponent(markup)}`;
+    parts.push(`![${alt}](${dataUrl})`);
+  };
   const walk = (node) => {
     if (!node || node.nodeType !== 1) return;
     const tag = node.tagName.toLowerCase();
@@ -252,30 +351,29 @@ const enrichStructuredContent = (root) => {
       return;
     }
     if (tag === "img") {
-      const alt = (node.getAttribute("alt") || "image").replace(/\s+/g, " ").trim();
-      const src = node.getAttribute("src") || node.getAttribute("data-src") || "";
-      if (src && !/^data:image\/svg/i.test(src)) {
-        parts.push(`![${alt}](${src})`);
-      } else if (alt && !/^(image|img)$/i.test(alt)) {
-        parts.push(`[image: ${alt}]`);
-      } else {
-        parts.push("[image]");
-      }
+      pushImgMd(node);
       return;
     }
-    // Generated-image containers without a usable <img> yet
+    if (tag === "svg") {
+      pushInlineSvg(node);
+      return;
+    }
+    // Generated-image / attachment containers: emit every img/svg inside, then stop.
     if (
-      /image|generated|media/i.test(node.getAttribute("data-test-id") || "") ||
-      /image|generated|media/i.test(node.className || "")
+      /image|generated|media|attachment|uploaded/i.test(node.getAttribute("data-test-id") || "") ||
+      /image|generated|media|attachment|uploaded/i.test(node.className || "")
     ) {
-      const img = node.querySelector("img");
-      if (img) {
-        walk(img);
+      const imgs = collectImgEls(node);
+      const svgs = [...(node.querySelectorAll?.("svg") || [])];
+      if (imgs.length || svgs.length) {
+        for (const img of imgs) pushImgMd(img);
+        for (const svg of svgs) pushInlineSvg(svg);
         return;
       }
     }
     for (const child of node.children || []) walk(child);
   };
+  expandShowMoreNearImages(root);
   walk(root);
   // Dedup while preserving order
   const seen = new Set();
@@ -284,6 +382,38 @@ const enrichStructuredContent = (root) => {
     seen.add(p);
     return true;
   });
+};
+
+/** Merge structured enrich bits into plain turn text (images always for user+model). */
+const mergeStructuredIntoText = (role, plain, structured) => {
+  if (!structured.length) return plain;
+  const imagesOnly = role === "user";
+  const candidates = imagesOnly
+    ? structured.filter(
+        (p) => p.startsWith("![") || p === "[image]" || p.startsWith("[image:")
+      )
+    : structured;
+  if (!candidates.length) return plain;
+  const missing = candidates.filter((p) => {
+    if (p.startsWith("![") || p === "[image]" || p.startsWith("[image:")) {
+      // Keep markdown image even when alt text already appears in plain.
+      const url = (p.match(/\(([^)]+)\)/) || [])[1];
+      return url ? !plain.includes(url) : !plain.includes(p);
+    }
+    if (p.startsWith("```")) {
+      const body = p.replace(/^```[\w+-]*\n?/, "").replace(/\n?```$/, "");
+      return body && !plain.includes(body.slice(0, Math.min(80, body.length)));
+    }
+    if (p.includes("| ---")) return !plain.includes("|") || plain.split("\n").length < 3;
+    return !plain.includes(p.slice(0, Math.min(60, p.length)));
+  });
+  if (!missing.length) {
+    if (!imagesOnly && structured.some((p) => p.startsWith("```")) && !plain.includes("```")) {
+      return [plain, ...structured.filter((p) => p.startsWith("```"))].filter(Boolean).join("\n\n");
+    }
+    return plain;
+  }
+  return [plain, ...missing].filter(Boolean).join("\n\n").trim();
 };
 
 const textFromTurnEl = (el, role) => {
@@ -308,38 +438,70 @@ const textFromTurnEl = (el, role) => {
     }
   }
   // Collapsed user bubbles line-clamp innerText; query-text-line nodes still hold the full prompt.
+  let plain = "";
   if (role === "user") {
     const lines = [...el.querySelectorAll(".query-text-line")]
       .map((n) => (n.textContent || "").trim())
       .filter(Boolean);
     if (lines.length) {
-      return cleanDomTurnText(role, lines.join("\n"));
+      plain = cleanDomTurnText(role, lines.join("\n"));
     }
   }
-  const structured = enrichStructuredContent(root);
-  const plain = cleanDomTurnText(role, (root.innerText || "").trim());
+  // Enrich from the full turn card so user attachment thumbnails outside .query-text are found.
+  const enrichRoot = role === "user" ? el : root;
+  const structured = enrichStructuredContent(enrichRoot);
+  if (!plain) {
+    plain = cleanDomTurnText(role, (root.innerText || "").trim());
+  }
+  return mergeStructuredIntoText(role, plain, structured);
+};
 
-  if (role === "user") return plain;
+const MD_IMAGE_RE = /!\[([^\]]*)\]\(([^)\s]+)\)/g;
 
-  // Merge: if structured bits aren't already represented in plain text, append them.
-  if (!structured.length) return plain;
-  const missing = structured.filter((p) => {
-    if (p.startsWith("![") || p === "[image]" || p.startsWith("[image:")) return true;
-    if (p.startsWith("```")) {
-      const body = p.replace(/^```[\w+-]*\n?/, "").replace(/\n?```$/, "");
-      return body && !plain.includes(body.slice(0, Math.min(80, body.length)));
+/** Extract markdown + DOM images from turns for the query result payload (all imgs + SVG). */
+const collectTurnImages = (turns) => {
+  const out = [];
+  const seen = new Set();
+  const push = (role, url, alt, turn_index) => {
+    if (!url || !isImgSrc(url)) return;
+    const key = `${turn_index}|${role}|${url}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ role, url, alt: alt || "", turn_index });
+  };
+  (turns || []).forEach((t, turn_index) => {
+    const role = t.role || "gemini";
+    const text = String(t.text || "");
+    MD_IMAGE_RE.lastIndex = 0;
+    let m;
+    while ((m = MD_IMAGE_RE.exec(text))) {
+      push(role, m[2], m[1], turn_index);
     }
-    if (p.includes("| ---")) return !plain.includes("|") || plain.split("\n").length < 3;
-    return !plain.includes(p.slice(0, Math.min(60, p.length)));
   });
-  if (!missing.length) {
-    // Prefer fenced/table form when plain already has the substance.
-    if (structured.some((p) => p.startsWith("```")) && !plain.includes("```")) {
-      return [plain, ...structured.filter((p) => p.startsWith("```"))].filter(Boolean).join("\n\n");
+  // DOM fallback: every img + inline svg on the turn card.
+  const nodes = document.querySelectorAll("user-query, model-response");
+  nodes.forEach((el, turn_index) => {
+    const tag = el.tagName.toLowerCase();
+    const role = tag.includes("user") ? "user" : "gemini";
+    for (const img of collectImgEls(el)) {
+      const url = img.getAttribute("src") || img.getAttribute("data-src") || "";
+      const alt = (img.getAttribute("alt") || "").replace(/\s+/g, " ").trim();
+      push(role, url, alt, turn_index);
     }
-    return plain;
-  }
-  return [plain, ...missing].filter(Boolean).join("\n\n").trim();
+    for (const svg of el.querySelectorAll("svg")) {
+      const alt = (
+        svg.getAttribute("aria-label") ||
+        svg.getAttribute("title") ||
+        "svg"
+      )
+        .replace(/\s+/g, " ")
+        .trim();
+      const markup = String(svg.outerHTML || "").trim();
+      if (!markup) continue;
+      push(role, `data:image/svg+xml;utf8,${encodeURIComponent(markup)}`, alt, turn_index);
+    }
+  });
+  return out;
 };
 
 const walkCollectTurns = (node, out, seen) => {
@@ -662,6 +824,141 @@ const findComposer = () => {
   return null;
 };
 
+/** Composer shell that often hosts attachment chips outside the contenteditable. */
+const findComposerShell = (composer) => {
+  if (!composer) return null;
+  return (
+    composer.closest(
+      'form, [class*="input-area" i], [class*="composer" i], [class*="prompt" i], rich-textarea, .text-input-field, .input-area'
+    ) || composer.parentElement
+  );
+};
+
+const countComposerAttachments = (composer) => {
+  const shell = findComposerShell(composer) || composer?.parentElement || document.body;
+  if (!shell) return 0;
+  // Also scan a wider footer/input region — chips often sit outside the contenteditable.
+  const scopes = [
+    shell,
+    composer?.closest?.("main, [role='main'], body") || document.body,
+  ].filter(Boolean);
+  const chipSels = [
+    "[data-test-id*='attachment' i]",
+    "[data-test-id*='file-preview' i]",
+    "[data-test-id*='uploaded' i]",
+    "[data-test-id*='image-preview' i]",
+    "[class*='attachment' i]",
+    "[class*='file-preview' i]",
+    "[class*='uploader-file' i]",
+    "[class*='pending-file' i]",
+    "[class*='image-preview' i]",
+    "uploaded-image",
+    "file-preview",
+    "attachment-chip",
+    "files-chip",
+    '[aria-label*="Remove attachment" i]',
+    '[aria-label*="Remove file" i]',
+    '[aria-label*="Remove image" i]',
+    '[aria-label*="Remove" i][aria-label*="png" i]',
+    '[aria-label*="Remove" i][aria-label*="image" i]',
+  ];
+  const seen = new Set();
+  let n = 0;
+  for (const scope of scopes) {
+    for (const sel of chipSels) {
+      let nodes;
+      try {
+        nodes = scope.querySelectorAll(sel);
+      } catch {
+        continue;
+      }
+      for (const el of nodes) {
+        // Prefer chips near the composer (bottom half / same form).
+        if (scope !== shell) {
+          const r = el.getBoundingClientRect?.();
+          if (r && r.top < window.innerHeight * 0.35) continue;
+        }
+        if (seen.has(el)) continue;
+        seen.add(el);
+        n += 1;
+      }
+    }
+    // Thumbnail imgs: blob/data pasted previews — keep tiny smoke images (e.g. 8×8).
+    for (const img of scope.querySelectorAll("img")) {
+      if (seen.has(img)) continue;
+      const src = img.getAttribute("src") || img.getAttribute("data-src") || "";
+      if (!isComposerPreviewSrc(src)) continue;
+      if (!/^(blob:|data:image\/)/i.test(src) && !/^https?:/i.test(src)) continue;
+      // Skip obvious UI chrome icons (no blob/data and very small named icons).
+      const area = imgPixelArea(img);
+      if (!/^(blob:|data:image\/)/i.test(src) && area > 0 && area < 400) continue;
+      if (scope !== shell) {
+        const r = img.getBoundingClientRect?.();
+        if (r && r.top < window.innerHeight * 0.35) continue;
+      }
+      seen.add(img);
+      n += 1;
+    }
+  }
+  return n;
+};
+
+/**
+ * Wait until Gemini shows an attachment chip/preview after image paste.
+ * @param {Element} composer
+ * @param {{ minCount?: number, baseline?: number }} opts
+ */
+const waitForComposerAttachment = async (composer, opts = {}) => {
+  const minCount = Math.max(1, Number(opts.minCount) || 1);
+  const baseline = Math.max(0, Number(opts.baseline) || 0);
+  const want = baseline + minCount;
+  const deadline = Date.now() + 12_000;
+  while (Date.now() < deadline) {
+    throwIfRemoteAborted();
+    if (countComposerAttachments(composer) >= want) return true;
+    await gSleep(450, 120, 200, 850);
+  }
+  throw Object.assign(
+    new Error(
+      `composer attachment chip missing after image paste ` +
+        `(have ${countComposerAttachments(composer)}, want >= ${want})`
+    ),
+    { attachmentMissing: true }
+  );
+};
+
+const pasteImagesIntoComposer = async (composer, images, params) => {
+  const list = Array.isArray(images) ? images.filter(Boolean) : [];
+  if (!list.length) return;
+  const baseline = countComposerAttachments(composer);
+  for (let i = 0; i < list.length; i++) {
+    throwIfRemoteAborted();
+    const img = list[i];
+    try {
+      await H.humanPasteImage(composer, img);
+    } catch (err) {
+      if (err?.cancelled || err?.aborted) throw err;
+      const msg = String(err?.message ?? err);
+      if (params?.debug) {
+        throw Models.failWithDebug(msg, "image_paste_failed");
+      }
+      throw err;
+    }
+    try {
+      await waitForComposerAttachment(composer, {
+        minCount: i + 1,
+        baseline,
+      });
+    } catch (err) {
+      if (params?.debug) {
+        throw Models.failWithDebug(String(err?.message ?? err), "attachment_missing");
+      }
+      throw err;
+    }
+    await gSleep(550, 150, 250, 1100);
+  }
+};
+
 const sendButtonEnabled = (el) => {
   if (!el) return false;
   if (el.disabled) return false;
@@ -692,7 +989,19 @@ const isGenerating = () => {
     'button[aria-label*="Stop" i], button[aria-label*="stop generating" i]'
   );
   if (stop && !stop.disabled) return true;
-  return !!document.querySelector('[aria-label*="Generating" i], .generating, [data-generating]');
+  if (
+    document.querySelector(
+      '[aria-label*="Generating" i], .generating, [data-generating], [data-test-id*="thinking" i], [class*="thinking" i], [class*="thought" i]'
+    )
+  ) {
+    return true;
+  }
+  // Pre-token thinking copy / Thoughts panel (English UI).
+  const probe = document.body?.innerText?.slice?.(-4000) || "";
+  if (/\b(thinking|thoughts?|reasoning)\b/i.test(probe) && /stop generating/i.test(probe)) {
+    return true;
+  }
+  return false;
 };
 
 const responseTextLen = () => {
@@ -792,7 +1101,7 @@ const readLastReplyHuman = async ({ reason } = {}) => {
     const rect = el.getBoundingClientRect();
     const safe = composerSafeBottom();
 
-    if (reason === "mid_stream") {
+    if (reason === "mid_stream" || reason === "nudge") {
       return await scrollReplyTailDuringStream();
     }
 
@@ -823,7 +1132,19 @@ const generationProgressSignals = () => {
   const gen = isGenerating();
   const len = responseTextLen();
   const busy = !!document.querySelector(
-    '[aria-busy="true"], [data-is-streaming], .loading-indicator, .partial-response, [class*="streaming" i], [class*="generating" i]'
+    [
+      '[aria-busy="true"]',
+      "[data-is-streaming]",
+      ".loading-indicator",
+      ".partial-response",
+      '[class*="streaming" i]',
+      '[class*="generating" i]',
+      '[class*="thinking" i]',
+      '[data-test-id*="thinking" i]',
+      '[class*="progress" i]',
+      "mat-progress-spinner",
+      '[role="progressbar"]',
+    ].join(", ")
   );
   return { gen, len, busy, active: gen || busy };
 };
@@ -861,6 +1182,9 @@ const createGenerationWaitState = (timeoutMs) => {
     idleLimitMs: timeoutMs,
     hardLimitMs: timeoutMs,
     quietLimitMs: Math.min(25_000, Math.max(12_000, Math.floor(timeoutMs * 0.2))),
+    // Flat-answer nudge: first fire ~60s without len growth; then cooldown ~50s.
+    nudgeAfterMs: gaussMs(60_000, 4_000, 55_000, 70_000),
+    nudgeCooldownMs: gaussMs(52_000, 4_000, 45_000, 60_000),
     sawGen: false,
     peakLen: 0,
     stable: 0,
@@ -872,6 +1196,10 @@ const createGenerationWaitState = (timeoutMs) => {
     lastScrollTop: 0,
     lastProgressAt: start,
     lastLenChangeAt: start,
+    // Activity (Stop/thinking) vs answer progress — do NOT reset idle on activity alone.
+    lastActivityAt: start,
+    lastNudgeAt: 0,
+    pendingNudge: null,
     minWaitMs: 2500,
     markProgress() {
       this.lastProgressAt = Date.now();
@@ -957,23 +1285,85 @@ const generationSettled = (state, bodyLen, active, elapsed) => {
   return null;
 };
 
-const emitGenerationDelta = (onProgress, state, { gen, busy, bodyLen, elapsed, now, tailEl, tailGap }) => {
+const emitGenerationDelta = (
+  onProgress,
+  state,
+  { gen, busy, bodyLen, elapsed, now, tailEl, tailGap }
+) => {
   if (typeof onProgress !== "function") return;
   try {
     const root = H.resolveScrollRoot(tailEl || document.body);
-    onProgress({
+    const payload = {
       generating: !!(gen || busy),
       elapsed_ms: elapsed,
       response_len: bodyLen,
+      // Answer progress only — Stop-lit thinking does not reset this.
       idle_ms: now - state.lastProgressAt,
+      activity_ms: now - state.lastActivityAt,
       hard_left_ms: state.hardLimitMs - elapsed,
       tail_gap: Math.round(Math.max(-9999, Math.min(9999, tailGap))),
       scroll_fires: state.scrollFires,
       scroll_top: Math.round(root?.scrollTop || state.lastScrollTop || 0),
-    });
+    };
+    if (state.pendingNudge) {
+      payload.nudge = true;
+      payload.nudge_reason = state.pendingNudge.reason || "flat_answer";
+      state.pendingNudge = null;
+    }
+    onProgress(payload);
   } catch {
     /* ignore */
   }
+};
+
+/**
+ * After ~60s with no answer-length growth: human scrolls + wander (no OS focus steal).
+ * Does not markProgress() — hard timeout still wins on a true hang.
+ */
+const maybeFlatAnswerNudge = async (state, bodyLen) => {
+  const now = Date.now();
+  if (now - state.start < state.nudgeAfterMs) return false;
+  if (now - state.lastLenChangeAt < state.nudgeAfterMs) return false;
+  if (state.lastNudgeAt && now - state.lastNudgeAt < state.nudgeCooldownMs) return false;
+  if (now - state.start >= state.hardLimitMs - 5_000) return false;
+
+  state.lastNudgeAt = now;
+  throwIfRemoteAborted();
+
+  const tail = latestResponseTailEl();
+  const root = H.resolveScrollRoot(tail || document.body);
+  try {
+    await H.humanScrollNudge(root);
+  } catch {
+    /* ignore */
+  }
+  await gSleep(280, 80, 120, 480);
+
+  let scrollApplied = false;
+  try {
+    const scrollRes = await readLastReplyHuman({ reason: "nudge" });
+    if (scrollRes?.applied) {
+      scrollApplied = true;
+      state.scrollFires += 1;
+      state.lastScrollAt = Date.now();
+      state.lenAtLastScroll = bodyLen;
+      state.lastScrollTop = Math.round(root?.scrollTop || 0);
+    }
+  } catch {
+    /* ignore */
+  }
+
+  try {
+    await H.wanderPointer();
+  } catch {
+    /* ignore */
+  }
+
+  state.pendingNudge = {
+    reason: document.visibilityState === "visible" ? "flat_answer" : "flat_answer_hidden",
+    scroll_applied: scrollApplied,
+  };
+  return true;
 };
 
 const waitForGenerationEnd = async (timeoutMs, onProgress) => {
@@ -995,6 +1385,7 @@ const waitForGenerationEnd = async (timeoutMs, onProgress) => {
     if (active) {
       state.sawGen = true;
       state.stable = 0;
+      state.lastActivityAt = now;
     }
     if (state.lastLen >= 0 && Math.abs(bodyLen - state.lastLen) > 15) {
       state.markProgress();
@@ -1056,6 +1447,7 @@ const waitForGenerationEnd = async (timeoutMs, onProgress) => {
     }
 
     state.lastLen = bodyLen;
+    await maybeFlatAnswerNudge(state, bodyLen);
     if (elapsed > gaussMs(2100, 400, 1200, 3500) && Math.random() < 0.12) {
       try {
         await H.wanderPointer();
@@ -1063,7 +1455,15 @@ const waitForGenerationEnd = async (timeoutMs, onProgress) => {
         /* ignore */
       }
     }
-    emitGenerationDelta(onProgress, state, { gen, busy, bodyLen, elapsed, now, tailEl, tailGap });
+    emitGenerationDelta(onProgress, state, {
+      gen,
+      busy,
+      bodyLen,
+      elapsed,
+      now: Date.now(),
+      tailEl,
+      tailGap,
+    });
     await H.sleep(H.gaussianDelay(450, 100, 250, 800));
   }
   await gSleep(850, 180, 450, 1400);
@@ -1472,7 +1872,7 @@ const ensureNewChat = async ({ debug = false } = {}) => {
     if (debug) throw Models.failWithDebug(msg, "new_chat_missing");
     throw new Error(msg);
   }
-  await H.focusTab();
+  await H.focusTab({ stealOsFocus: true });
   await H.humanClick(ctrl);
   const deadline = Date.now() + gaussMs(9000, 1200, 6000, 14000);
   while (Date.now() < deadline) {
@@ -1518,7 +1918,7 @@ const composePromptInGemini = async (text, params, emit) => {
     if (params.debug) throw Models.failWithDebug("composer not found", "composer_not_found");
     throw new Error("composer not found");
   }
-  await H.focusTab();
+  await H.focusTab({ stealOsFocus: true });
   try {
     await H.humanKey(composer, "Escape");
   } catch {
@@ -1558,6 +1958,13 @@ const composePromptInGemini = async (text, params, emit) => {
     if (params.debug) throw Models.failWithDebug(msg, "compose_failed");
     throw new Error(msg);
   }
+  // Paste images after text compose (humanType clears the composer) and before submit.
+  if (Array.isArray(params.images) && params.images.length) {
+    await emit(EventType.DELTA, { composing: true, response_len: 0, attaching: true });
+    await pasteImagesIntoComposer(composer, params.images, params);
+    throwIfRemoteAborted();
+    await emit(EventType.DELTA, { composing: true, response_len: 0, attaching: false });
+  }
   await H.betweenActions();
   return composer;
 };
@@ -1587,7 +1994,7 @@ const submitPromptAndWaitForCid = async (composer, text, params, emit) => {
     return submitStarted();
   };
 
-  await H.focusTab();
+  await H.focusTab({ stealOsFocus: true });
   try {
     composer.focus();
   } catch {
@@ -1596,7 +2003,7 @@ const submitPromptAndWaitForCid = async (composer, text, params, emit) => {
   await H.humanKey(composer, "Enter", { requireCdp: true });
   let started = await pollSubmitStart(gaussMs(2800, 400, 2000, 3500));
   if (!started && H.composerHasPrompt(composer, text)) {
-    await H.focusTab();
+    await H.focusTab({ stealOsFocus: true });
     const send = findSendButton();
     if (send) {
       await H.humanClick(send, { forceCdp: true });
@@ -1840,10 +2247,12 @@ const remoteQuery = async (params, emit) => {
     /* ignore */
   }
 
+  const images = collectTurnImages(turns);
   return {
     conversation_id: id,
     title: pageTitle(),
     turns,
+    images,
     complete,
     model: modelRequested,
     effort: effortRequested,
@@ -1894,14 +2303,28 @@ const handleRemoteMessage = (msg, _sender, sendResponse) => {
       return true;
 
     case MsgType.REMOTE_CANCEL: {
+      const cid = msg.commandId;
+      // Cancel is per command. A stale cancel for another id must not abort this tab's slot.
+      if (cid && CS.remoteCommandId && cid !== CS.remoteCommandId) {
+        sendResponse({ ok: true, ignored: true });
+        return true;
+      }
       setRemoteAborted(true);
       sendResponse({ ok: true, aborted: true });
       return true;
     }
 
     case MsgType.REMOTE: {
+      if (CS.remoteActive) {
+        sendResponse({
+          ok: false,
+          error: "remote command already active on this tab",
+        });
+        return true;
+      }
       const { commandId, kind, params } = msg;
       const genAtStart = CS.generation;
+      CS.remoteCommandId = commandId || null;
       setRemoteAborted(false);
       CS.remoteActive = true;
       (async () => {
@@ -1948,6 +2371,7 @@ const handleRemoteMessage = (msg, _sender, sendResponse) => {
         } finally {
           if (stillMine()) {
             CS.remoteActive = false;
+            if (CS.remoteCommandId === commandId) CS.remoteCommandId = null;
             setRemoteAborted(false);
           }
         }
@@ -1983,6 +2407,7 @@ if (globalThis.__KB_CONTENT_HASH_ACTIVE === CONTENT_HASH && globalThis.__KB_CONT
     setRemoteAborted(true);
     CS.generation += 1;
     CS.remoteActive = false;
+    CS.remoteCommandId = null;
     if (globalThis.__KB_CONTENT_HASH_ACTIVE === CONTENT_HASH) {
       globalThis.__KB_CONTENT_HASH_ACTIVE = "";
     }
@@ -2033,6 +2458,7 @@ if (globalThis.__KB_CONTENT_HASH_ACTIVE === CONTENT_HASH && globalThis.__KB_CONT
   window.addEventListener("popstate", csDisposers.popstate);
 
   csDisposers.visibility = () => {
+    // Extract when shown again (mid-gen no longer steals OS focus on hide).
     if (document.visibilityState === "visible") scheduleExtract();
   };
   document.addEventListener("visibilitychange", csDisposers.visibility);

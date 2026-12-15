@@ -34,10 +34,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   const callTrusted = async (action, payload = {}) => {
     try {
+      const commandId = globalThis.__KB_CS_STATE?.remoteCommandId || null;
       const res = await chrome.runtime.sendMessage({
         type: MsgType.TRUSTED_INPUT,
         action,
         ...payload,
+        commandId,
       });
       if (res?.aborted) {
         throw Object.assign(new Error("command cancelled"), {
@@ -52,20 +54,31 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     }
   };
 
-  /** Bring the Gemini tab/window to the front (generation often stalls in background). */
-  const focusTab = async () => {
+  /**
+   * Bring the Gemini tab forward.
+   * @param {{ stealOsFocus?: boolean }} [opts] — when true, also focus the OS window
+   *   (compose/submit). Default false: tab-active only, no window steal.
+   */
+  const focusTab = async ({ stealOsFocus = false } = {}) => {
     try {
-      const res = await chrome.runtime.sendMessage({ type: MsgType.FOCUS_TAB });
+      const res = await chrome.runtime.sendMessage({
+        type: MsgType.FOCUS_TAB,
+        stealOsFocus: !!stealOsFocus,
+      });
       if (res?.ok === false) return res;
     } catch (err) {
       return { ok: false, error: String(err?.message ?? err) };
     }
-    // Wait until the document is visible (activateTab is async across processes).
-    const t0 = Date.now();
-    while (document.visibilityState !== "visible" && Date.now() - t0 < 2500) {
-      await sleep(gaussianDelay(120, 35, 60, 220));
+    if (stealOsFocus) {
+      // Wait until the document is visible (stealOsFocus is async across processes).
+      const t0 = Date.now();
+      while (document.visibilityState !== "visible" && Date.now() - t0 < 2500) {
+        await sleep(gaussianDelay(120, 35, 60, 220));
+      }
+      await sleep(gaussianDelay(180, 50, 80, 320));
+    } else {
+      await sleep(gaussianDelay(80, 25, 40, 150));
     }
-    await sleep(gaussianDelay(180, 50, 80, 320));
     return { ok: true, visible: document.visibilityState === "visible" };
   };
 
@@ -230,6 +243,20 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       await humanScroll(delta);
       if (iter < 2) await sleep(gaussianDelay(320, 90, 160, 640));
     }
+  };
+
+  /**
+   * Short up-then-down (or reverse) wheel on a scroll root — keepalive activity,
+   * not a single jump to bottom.
+   */
+  const humanScrollNudge = async (root) => {
+    const target = root || resolveScrollRoot(document.body);
+    const upFirst = Math.random() < 0.55;
+    const a = Math.round(gaussianDelay(180, 50, 90, 320));
+    const b = Math.round(gaussianDelay(220, 60, 110, 380));
+    await humanScrollInRoot(target, upFirst ? -a : a);
+    await sleep(gaussianDelay(220, 60, 100, 400));
+    await humanScrollInRoot(target, upFirst ? b : -b);
   };
 
   const humanClick = async (el, opts = {}) => {
@@ -634,7 +661,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       }
     }
     const requireCdp = !!opts.requireCdp;
-    const trusted = await callTrusted(TrustedAction.KEY, keyMeta(key));
+    const meta = { ...keyMeta(key), ...(opts.modifiers || {}) };
+    if (opts.ctrlKey) meta.ctrlKey = true;
+    if (opts.metaKey) meta.metaKey = true;
+    if (opts.altKey) meta.altKey = true;
+    if (opts.shiftKey) meta.shiftKey = true;
+    const trusted = await callTrusted(TrustedAction.KEY, meta);
     if (trusted?.ok) return;
     if (requireCdp) {
       throw new Error(
@@ -642,6 +674,39 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       );
     }
     if (el) await fireKeyPairFallback(el, key === "Enter" ? "\n" : key);
+  };
+
+  /**
+   * Paste an image into the focused composer via clipboard write + Ctrl/Cmd+V.
+   * @param {Element} el composer element
+   * @param {{ mime: string, data_base64: string, name?: string }} image
+   */
+  const humanPasteImage = async (el, image) => {
+    if (!el) throw new Error("humanPasteImage: missing element");
+    if (!image?.data_base64 && !image?.dataBase64) {
+      throw new Error("humanPasteImage: missing data_base64");
+    }
+    await humanClick(el);
+    await sleep(gaussianDelay(160, 45, 80, 300));
+    try {
+      el.focus();
+    } catch {
+      /* ignore */
+    }
+    const trusted = await callTrusted(TrustedAction.PASTE, {
+      image: {
+        mime: image.mime || image.contentType || "image/png",
+        data_base64: image.data_base64 || image.dataBase64,
+        name: image.name || "",
+      },
+    });
+    if (trusted?.ok) return trusted;
+    throw Object.assign(
+      new Error(
+        `image paste failed: ${trusted?.reason || trusted?.error || "not ok"}`
+      ),
+      { imagePasteFailed: true, cdpTimeout: !!trusted?.cdpTimeout }
+    );
   };
 
   const wanderPointer = async () => {
@@ -672,10 +737,12 @@ export {
   humanScroll,
   resolveScrollRoot,
   humanScrollInRoot,
+  humanScrollNudge,
   scrollIntoViewHuman,
   humanClick,
   humanType,
   humanKey,
+  humanPasteImage,
   focusTab,
   wanderPointer,
   composerText,

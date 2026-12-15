@@ -26,28 +26,35 @@ When smoke-testing `kb-cli` / the Gemini extension (`query`, chip match, keepali
 
 1. **Reload first** if you rebuilt since the last reload (see above).
 2. Prefer the **cheapest unlocked** model from a fresh `uv run kb-cli list-models`.
-3. Today that is usually **`Quick answers 3.5 Flash-Lite`** (not Pro, Argon, or locked Carbon).
-4. Keep prompts tiny (one-word reply) with a **new nonce** each run. Re-run `list-models` if the label set changes; never hard-code a locked SKU.
-5. Only use a heavier model when the test specifically needs that SKU (e.g. Argon chip-suffix regression).
-6. Do not enqueue while `browsers[].busy`; abort in-flight work with SIGINT or SIGTERM. SIGKILL leaves `busy` set.
+3. Today that is usually **`Auto`** (fallback **`Everyday help 4 Hydrogen`** if Auto is missing). Never Neon/Carbon for routine smokes; never locked Carbon.
+4. Keep prompts tiny (one-word reply) with a **new nonce** each run. Re-run `list-models` if the label set changes; never hard-code yesterday’s SKU as permanent.
+5. Only use a heavier model when the test specifically needs that SKU (e.g. Neon chip-suffix / High regression). Real reviews use Neon; `:high` only when Neon’s `efforts` includes `high`.
+6. Do not enqueue when the target has **no free slots** (`browsers[].busy` / `inflight >= max_inflight`). One extension instance supports up to **2** concurrent Gemini tabs. Abort in-flight work with SIGINT or SIGTERM. SIGKILL leaves capacity stuck until timeout.
 7. **After a fix + reload: re-smoke only what failed** (and a cheap live-build check if needed). Do not re-run the full suite.
 
 ```bash
-uv run kb-cli browsers   # one server; every browsers[].busy must be false
+uv run kb-cli browsers   # one server; prefer free capacity (busy false / inflight < max_inflight)
 uv run kb-cli list-models --timeout 180
 uv run kb-cli query "Reply with exactly one word: pong. nonce:$RANDOM" \
-  --model 'Quick answers 3.5 Flash-Lite' --timeout 180 --final-json
+  --model 'Auto' --timeout 180 --final-json
 ```
 
 **Model skip** (chip already matches): run the same `--model` twice. Assert `model_selected.payload.skipped === true` on the second (or first, if the chip was already that model). Do **not** use composing deltas as a skip proxy — keepalive still emits `composing: true` after select/skip. Skip gate is `pickerIsOpen()`, not `menuRoots().length` (closed `aria-controls` panels stay in the DOM).
 
-**Scroll deltas**: expect `tail_gap` / `scroll_top` / `hard_left_ms` on generation deltas. `scroll_fires` may stay `0` when Gemini auto-follows the tip above the composer while length grows.
+**Scroll deltas**: expect `tail_gap` / `scroll_top` / `hard_left_ms` on generation deltas. `scroll_fires` may stay `0` when Gemini auto-follows the tip above the composer while length grows. Flat thinking (no answer length growth) for ~60s triggers a **nudge**: short human scrolls + wander (no OS focus steal mid-gen); deltas may include `nudge: true` / `nudge_reason` / `activity_ms`. Compose/submit still steal OS focus; mid-generation does not. Nudge does **not** reset answer `idle_ms` — hard `--timeout` still wins.
 
 **Fresh vs continue**: `query` without `--conversation-id` forces a New chat (do not reuse densify/mine tabs). Pass `--conversation-id` to continue a thread. `list-models` accepts `--final-json` for script parity (output is already one JSON object).
 
 **Never** `kb-cli … | python <<'PY'` — the heredoc steals stdin from the pipe. Write CLI JSON to a file, then `python` that path (or use `python -c` with an explicit file read).
 
-If `kb-cli browsers` cannot connect, start **one** `kb serve` on `:9099`. If the port is already open, do not start another — duplicate listeners flap `browsers[]`.
+On this machine `kb serve` runs as the **user systemd** unit `knowledge-base.service` (`127.0.0.1:9099`). Prefer restart/status via systemctl — do **not** start a second `uv run kb serve` (duplicate listeners flap `browsers[]`):
+
+```bash
+systemctl --user status knowledge-base.service
+systemctl --user restart knowledge-base.service
+```
+
+If `kb-cli browsers` cannot connect, check that unit first; only fall back to a one-off `uv run kb serve --host 127.0.0.1 --port 9099` when the unit is absent.
 
 ## Waits / pacing (no fixed sleeps)
 

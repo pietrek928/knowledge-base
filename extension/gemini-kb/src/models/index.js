@@ -13,6 +13,7 @@ import {
   looksLikeModelLabel,
   isEffortOnlyLabel,
   isModelRowLabel,
+  normalizeModelLabel,
   pickModelRow,
   modelsFromItems as modelsFromItemsPure,
   EFFORT_START_RE,
@@ -154,8 +155,14 @@ const capturePageDebugHtml = () =>
       'button[aria-haspopup="true"]',
       'button[aria-label*="Flash" i]',
       'button[aria-label*="Pro" i]',
+      'button[aria-label*="Hydrogen" i]',
+      'button[aria-label*="Neon" i]',
+      'button[aria-label*="Auto" i]',
       '[role="button"][aria-label*="Flash" i]',
       '[role="button"][aria-label*="Pro" i]',
+      '[role="button"][aria-label*="Hydrogen" i]',
+      '[role="button"][aria-label*="Neon" i]',
+      '[role="button"][aria-label*="Auto" i]',
     ];
     const scored = [];
     for (const s of sels) {
@@ -170,7 +177,7 @@ const capturePageDebugHtml = () =>
         if (/bard-mode-menu-button/.test(testId)) score += 10;
         if (/mode picker/i.test(t)) score += 8;
         if (looksLikeModelLabel(t)) score += 5;
-        if (/\b(flash|argon|helium|pro)\b/i.test(t)) score += 3;
+        if (/\b(flash|argon|helium|hydrogen|neon|carbon|pro|auto)\b/i.test(t)) score += 3;
         if (n.getAttribute("aria-haspopup")) score += 1;
         // Prefer near bottom (composer toolbar) over top account chrome.
         const rect = n.getBoundingClientRect();
@@ -213,7 +220,7 @@ const capturePageDebugHtml = () =>
       const probe = `${el.getAttribute("aria-label") || ""} ${el.textContent || ""}`.slice(0, 400);
       // Skip unrelated chrome menus (upload, account, …).
       if (/upload file|attach|google apps|account|settings/i.test(probe) &&
-          !/mode|argon|helium|flash|pro|thinking/i.test(probe)) {
+          !/mode|argon|helium|hydrogen|neon|flash|pro|thinking|\bauto\b/i.test(probe)) {
         continue;
       }
       roots.push(el);
@@ -221,7 +228,7 @@ const capturePageDebugHtml = () =>
     // Mode panels sometimes live only in a cdk pane without role=menu yet.
     for (const pane of document.querySelectorAll(".cdk-overlay-pane")) {
       const t = pane.innerText || "";
-      if (/argon|helium|neon|xenon|thinking level|\bflash\b|\bpro\b|mode picker/i.test(t)) {
+      if (/argon|helium|hydrogen|neon|xenon|thinking level|\bflash\b|\bpro\b|\bauto\b|mode picker/i.test(t)) {
         roots.push(pane);
       }
     }
@@ -235,7 +242,7 @@ const capturePageDebugHtml = () =>
     const items = [];
     const seen = new Set();
     const push = (el, label) => {
-      const t = (label || "").replace(/\s+/g, " ").trim();
+      const t = normalizeModelLabel(label);
       if (!t || t.length > 120) return;
       if (isJunkChromeLabel(t)) return;
       if (seen.has(t)) return;
@@ -249,10 +256,10 @@ const capturePageDebugHtml = () =>
       )) {
         const label = el.getAttribute("aria-label") || el.textContent || "";
         // Keep mode-ish rows; also keep short plain labels (new Gemini codenames).
-        const t = label.replace(/\s+/g, " ").trim();
+        const t = normalizeModelLabel(label);
         if (!t) continue;
         const modeish =
-          /gemini|flash|pro|ultra|thinking|effort|fast|medium|high|low|argon|helium|neon|xenon|krypton|radon|mode|level/i.test(
+          /gemini|flash|pro|ultra|thinking|effort|fast|medium|high|low|argon|helium|hydrogen|neon|xenon|krypton|radon|carbon|auto|mode|level|everyday|analysis|complex/i.test(
             t
           ) || t.length <= 40;
         if (!modeish) continue;
@@ -277,7 +284,17 @@ const capturePageDebugHtml = () =>
   };
 
   const openPicker = async () => {
-    const trig = findModelTrigger();
+    let trig = findModelTrigger();
+    if (!trig) {
+      // Fresh /app: the mode chip mounts after the shell. Short gauss-backed wait.
+      const budget = H.gaussianDelay(2800, 600, 1600, 4500);
+      const t0 = Date.now();
+      while (!trig && Date.now() - t0 < budget) {
+        throwIfAborted();
+        await H.sleep(H.gaussianDelay(280, 70, 140, 520));
+        trig = findModelTrigger();
+      }
+    }
     if (!trig) throw new Error("model picker trigger not found");
     const isOpen = () =>
       trig.getAttribute("aria-expanded") === "true" || menuItems().length > 0;
@@ -746,7 +763,7 @@ const capturePageDebugHtml = () =>
     let models = [];
     let thinking_levels = [];
     let effort_levels_seen = [];
-    // Record chip before any probe clicks so we can restore Flash-Lite/Pro after Argon.
+    // Record chip before any probe clicks so we can restore Auto/Hydrogen after Neon.
     const priorModelLabel = readActiveModelLabel();
     const priorEffort = effortFromLabel(priorModelLabel) || DEFAULT_EFFORT;
     const ping = async (payload) => {
@@ -789,7 +806,7 @@ const capturePageDebugHtml = () =>
     }
 
     // High proof: default on; set probe_high=false to scrape-only.
-    // Only probe Argon (analysis SKU) — not every unlocked model.
+    // Only probe Neon (analysis SKU; was Argon) — not Auto/Hydrogen/Carbon.
     const doProbe = params?.probe_high !== false;
     debug.probe_high = doProbe;
     const probe_restore_failed = [];
@@ -798,8 +815,8 @@ const capturePageDebugHtml = () =>
       for (const m of models) {
         if (!m?.label) continue;
         if (/\bcarbon\b|\bunlock\b/i.test(m.label)) continue;
-        // Analysis SKU only — cuts idle risk vs probing Flash-Lite/Pro/Argon.
-        if (!/\bargon\b/i.test(m.label)) continue;
+        // Analysis SKU only — cuts idle risk vs probing Auto/Hydrogen/Carbon.
+        if (!/\bneon\b/i.test(m.label)) continue;
         probe_targets.push(m);
       }
     }
@@ -821,7 +838,7 @@ const capturePageDebugHtml = () =>
       debug.probe_restore_failed = probe_restore_failed;
     }
 
-    // After Argon probe, restore the model the thread/user was on (not leave Argon selected).
+    // After Neon probe, restore the model the thread/user was on (not leave Neon selected).
     if (probe_targets.length && priorModelLabel) {
       const afterProbe = readActiveModelLabel();
       const stillPrior = chipMatches(afterProbe, priorModelLabel);
@@ -966,6 +983,22 @@ const capturePageDebugHtml = () =>
             "effort_unlock_popup"
           );
         }
+      } else if (
+        !effortMenu.length &&
+        (wantEffort === DEFAULT_EFFORT || wantEffort === "medium")
+      ) {
+        // Auto (and some everyday SKUs) have no Thinking-level rows — medium is implicit.
+        await closePickerIfOpen();
+        const label = readActiveModelLabel();
+        if (!chipMatches(label, model)) {
+          debugThrow(
+            debug,
+            `model chip mismatch after select: requested=${model} chip=${label || "none"}. ` +
+              `Available unlocked: ${formatAvailable(items)}`,
+            "model_chip_mismatch"
+          );
+        }
+        return { model: want, effort: wantEffort, label, effort_implicit: true };
       } else {
         // Honest error: never claim wantEffort without a click or embedded match.
         debugThrow(

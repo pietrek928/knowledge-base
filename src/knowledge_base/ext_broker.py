@@ -63,6 +63,8 @@ class BrowserReg:
     capabilities: list[str] = field(default_factory=list)
     last_seen: float = field(default_factory=time.monotonic)
     busy: bool = False
+    inflight: int = 0
+    max_inflight: int = 1
     conversation_ids: set[str] = field(default_factory=set)
 
 
@@ -101,6 +103,26 @@ class ExtBroker:
 
     def _now(self) -> float:
         return time.monotonic()
+
+    def _active_claims(self, browser_id: str) -> int:
+        return sum(
+            1
+            for c in self._commands.values()
+            if c.claimed_by == browser_id and c.status not in TERMINAL
+        )
+
+    def _at_capacity(self, reg: BrowserReg) -> bool:
+        return reg.inflight >= max(1, reg.max_inflight)
+
+    def _sync_capacity(self, reg: BrowserReg, *, inflight: int | None = None) -> None:
+        """Refresh inflight/busy from claim count and optional extension report."""
+        claimed = self._active_claims(reg.browser_id)
+        if inflight is None:
+            reg.inflight = claimed
+        else:
+            # Prefer the higher of extension report vs local claims (avoid under-count races).
+            reg.inflight = max(0, int(inflight), claimed)
+        reg.busy = self._at_capacity(reg)
 
     def _prune_browsers(self) -> None:
         cutoff = self._now() - BROWSER_TTL_S
@@ -149,23 +171,18 @@ class ExtBroker:
                 }
             )
             if cmd.claimed_by and cmd.claimed_by in self._browsers:
-                self._browsers[cmd.claimed_by].busy = False
+                self._sync_capacity(self._browsers[cmd.claimed_by])
             cmd.wake.set()
             log.info(
                 "command timeout id=%s kind=%s (reaper)",
                 cmd.id[:8],
                 cmd.kind,
             )
-        # Clear busy if no non-terminal claimed command for that browser
+        # Clear stale capacity if claim count drifted
         for bid, reg in self._browsers.items():
-            if not reg.busy:
-                continue
-            active = any(
-                c.claimed_by == bid and c.status not in TERMINAL
-                for c in self._commands.values()
-            )
-            if not active:
-                reg.busy = False
+            prev_busy = reg.busy
+            self._sync_capacity(reg)
+            if prev_busy and not reg.busy:
                 log.info("cleared stale busy flag browser_id=%s", bid[:8])
 
     def live_browsers(self) -> list[dict[str, Any]]:
@@ -173,6 +190,7 @@ class ExtBroker:
         self._reap_stale_commands()
         out = []
         for b in self._browsers.values():
+            self._sync_capacity(b)
             out.append(
                 {
                     "browser_id": b.browser_id,
@@ -180,6 +198,8 @@ class ExtBroker:
                     "capabilities": list(b.capabilities),
                     "last_seen": b.last_seen,
                     "busy": b.busy,
+                    "inflight": b.inflight,
+                    "max_inflight": b.max_inflight,
                     "age_s": round(self._now() - b.last_seen, 2),
                 }
             )
@@ -192,6 +212,8 @@ class ExtBroker:
         account: str | None = None,
         capabilities: list[str] | None = None,
         conversation_ids: list[str] | None = None,
+        inflight: int | None = None,
+        max_inflight: int | None = None,
     ) -> dict[str, Any]:
         async with self._lock:
             self._reap_stale_commands()
@@ -205,14 +227,21 @@ class ExtBroker:
                 reg.capabilities = list(capabilities)
             if conversation_ids is not None:
                 reg.conversation_ids = set(conversation_ids)
+            if max_inflight is not None:
+                try:
+                    reg.max_inflight = max(1, int(max_inflight))
+                except (TypeError, ValueError):
+                    pass
+            self._sync_capacity(reg, inflight=inflight)
             self._browsers[browser_id] = reg
             self._wake_pollers()
             if is_new:
                 log.info(
-                    "extension connected browser_id=%s account=%s caps=%s",
+                    "extension connected browser_id=%s account=%s caps=%s max_inflight=%s",
                     browser_id[:8],
                     reg.account or "-",
                     ",".join(reg.capabilities) or "-",
+                    reg.max_inflight,
                 )
             elif account is not None and account != prev_account:
                 log.info(
@@ -228,9 +257,15 @@ class ExtBroker:
         *,
         account: str | None = None,
         conversation_ids: list[str] | None = None,
+        inflight: int | None = None,
+        max_inflight: int | None = None,
     ) -> dict[str, Any]:
         return await self.register(
-            browser_id, account=account, conversation_ids=conversation_ids
+            browser_id,
+            account=account,
+            conversation_ids=conversation_ids,
+            inflight=inflight,
+            max_inflight=max_inflight,
         )
 
     def _wake_pollers(self) -> None:
@@ -273,11 +308,14 @@ class ExtBroker:
                 live = matched
         if conversation_id:
             holding = [b for b in live if conversation_id in b.conversation_ids]
-            idle = [b for b in holding if not b.busy] or holding
-            if idle:
-                return idle[0].browser_id
-        idle = [b for b in live if not b.busy] or live
-        return idle[0].browser_id
+            # Prefer free capacity (not at max_inflight).
+            free = [b for b in holding if not self._at_capacity(b)] or holding
+            if free:
+                free.sort(key=lambda b: b.inflight)
+                return free[0].browser_id
+        free = [b for b in live if not self._at_capacity(b)] or live
+        free.sort(key=lambda b: b.inflight)
+        return free[0].browser_id
 
     def cache_search(
         self,
@@ -615,6 +653,11 @@ class ExtBroker:
 
     async def _try_claim(self, browser_id: str) -> Command | None:
         # Drain pending looking for match
+        reg = self._browsers.get(browser_id)
+        if reg:
+            self._sync_capacity(reg)
+            if self._at_capacity(reg):
+                return None
         skipped: list[str] = []
         found: Command | None = None
         while not self._pending.empty():
@@ -629,22 +672,22 @@ class ExtBroker:
                 skipped.append(cid)
                 continue
             if cmd.target_account:
-                reg = self._browsers.get(browser_id)
                 if not reg or (reg.account or "").lower() != cmd.target_account.lower():
                     skipped.append(cid)
                     continue
             cmd.status = CommandStatus.CLAIMED
             cmd.claimed_by = browser_id
-            reg = self._browsers.get(browser_id)
             if reg:
-                reg.busy = True
                 reg.last_seen = self._now()
+                self._sync_capacity(reg)
             found = cmd
             log.info(
-                "command claimed id=%s kind=%s browser_id=%s",
+                "command claimed id=%s kind=%s browser_id=%s inflight=%s/%s",
                 cmd.id[:8],
                 cmd.kind,
                 browser_id[:8],
+                reg.inflight if reg else "?",
+                reg.max_inflight if reg else "?",
             )
             break
         for cid in skipped:
@@ -675,7 +718,7 @@ class ExtBroker:
             )
             if cmd.status in TERMINAL and status_changing:
                 if cmd.claimed_by and cmd.claimed_by in self._browsers:
-                    self._browsers[cmd.claimed_by].busy = False
+                    self._sync_capacity(self._browsers[cmd.claimed_by])
                 log.info(
                     "ignoring late %s on terminal command id=%s status=%s",
                     type,
@@ -713,7 +756,7 @@ class ExtBroker:
                         )
                         cmd.result = payload or {"error": cmd.error}
                     if cmd.claimed_by and cmd.claimed_by in self._browsers:
-                        self._browsers[cmd.claimed_by].busy = False
+                        self._sync_capacity(self._browsers[cmd.claimed_by])
                     if cmd.parent_id:
                         await self._maybe_finish_parent(cmd.parent_id)
                     cmd.wake.set()
@@ -814,7 +857,7 @@ class ExtBroker:
                 }
             )
             if cmd.claimed_by and cmd.claimed_by in self._browsers:
-                self._browsers[cmd.claimed_by].busy = False
+                self._sync_capacity(self._browsers[cmd.claimed_by])
             if cmd.parent_id:
                 await self._maybe_finish_parent(cmd.parent_id)
             cmd.wake.set()
@@ -847,7 +890,7 @@ class ExtBroker:
                             }
                         )
                         if cmd.claimed_by and cmd.claimed_by in self._browsers:
-                            self._browsers[cmd.claimed_by].busy = False
+                            self._sync_capacity(self._browsers[cmd.claimed_by])
                         if cmd.parent_id:
                             await self._maybe_finish_parent(cmd.parent_id)
                         cmd.wake.set()
