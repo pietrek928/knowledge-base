@@ -100,6 +100,9 @@ assert(isJunkChromeLabel("Help"), "Help chrome still junk");
 assert(chipMatches("Neon", "Deeper analysis 4 Neon New"), "Neon short chip");
 assert(chipMatches("neon", "Deeper analysis 4 NeonNew"), "neon vs NeonNew");
 assert(chipMatches("Hydrogen", "Everyday help 4 Hydrogen"), "Hydrogen chip");
+assert(chipMatches("Deeper analysis Neon", "Deeper analysis 4 Neon"), "Neon versionless vs 4");
+assert(chipMatches("Deeper analysis 4 Neon", "Deeper analysis Neon"), "Neon 4 vs versionless");
+assert(!chipMatches("Deeper analysis Neon", "Deeper analysis 4 Helium"), "Neon ≠ Helium");
 assert(chipMatches("Auto", "Auto Adapts to your needs"), "Auto chip");
 assert(
   pickModelRow(

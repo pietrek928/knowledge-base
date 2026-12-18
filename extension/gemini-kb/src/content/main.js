@@ -10,8 +10,10 @@ import {
   MsgType,
   SearchSource,
   TrustedAction,
-  gaussMs,
+  TurnRole,
+  sampleGauss,
 } from "../shared/constants.js";
+import { pollUntil } from "../shared/poll.js";
 import * as H from "../human/index.js";
 import * as Models from "../models/index.js";
 import * as Page from "./page_state.js";
@@ -23,7 +25,7 @@ const CONTENT_HASH = Page.buildContentHash();
 
 const PAGE_SIZE = 10;
 const MAX_RPC_PAGES = 8;
-const gSleep = (mean, sigma, min, max) => H.sleep(gaussMs(mean, sigma, min, max));
+const gSleep = (mean, sigma, min, max) => H.sleep(sampleGauss(mean, sigma, min, max));
 
 // Always rebind — models (and reinjected worlds) call the page-state abort hook.
 Page.bindThrowIfRemoteAborted();
@@ -697,7 +699,7 @@ const runExtractAndSend = async ({ force = false } = {}) => {
   if (!id) return;
   if (Page.isExtracting() || Page.isRemoteActive()) return;
   const now = Date.now();
-  if (!force && now - Page.lastAttemptAt() < gaussMs(60_000, 12_000, 40_000, 95_000)) return;
+  if (!force && now - Page.lastAttemptAt() < sampleGauss(60_000, 12_000, 40_000, 95_000)) return;
   Page.setLastAttemptAt(now);
   Page.setExtracting(true);
   try {
@@ -733,7 +735,7 @@ const scheduleExtract = () => {
   Page.setExtractDebounce(
     setTimeout(
       () => runExtractAndSend({ force: false }),
-      gaussMs(4200, 900, 2200, 7500)
+      sampleGauss(4200, 900, 2200, 7500)
     )
   );
 };
@@ -863,12 +865,19 @@ const waitForComposerAttachment = async (composer, opts = {}) => {
   const minCount = Math.max(1, Number(opts.minCount) || 1);
   const baseline = Math.max(0, Number(opts.baseline) || 0);
   const want = baseline + minCount;
-  const deadline = Date.now() + 12_000;
-  while (Date.now() < deadline) {
-    Page.throwIfRemoteAborted();
-    if (countComposerAttachments(composer) >= want) return true;
-    await gSleep(450, 120, 200, 850);
-  }
+  const ok = await pollUntil({
+    signal: Page.getRemoteAbortSignal(),
+    deadlineMs: 12_000,
+    mean: 450,
+    sigma: 120,
+    lo: 200,
+    hi: 850,
+    sample: () => {
+      Page.throwIfRemoteAborted();
+      return countComposerAttachments(composer) >= want ? true : null;
+    },
+  });
+  if (ok) return true;
   const have = countComposerAttachments(composer);
   throw Object.assign(
     new Error(
@@ -906,8 +915,8 @@ const pasteImagesIntoComposer = async (composer, images, params) => {
     const img = list[i];
     const bag = { stole: false };
     const attachOpts = { minCount: i + 1, baseline };
-    // Hidden tab: clipboard.write hangs — steal once before first paste.
-    if (document.visibilityState !== "visible") {
+    // Hidden or unfocused tab: clipboard.write hangs — steal once before first paste.
+    if (document.visibilityState !== "visible" || !document.hasFocus()) {
       await stealComposerFocusOnce(composer, bag);
     }
     try {
@@ -1014,26 +1023,33 @@ const findSendButton = (composer = null, opts = {}) => {
 const waitForSendEnabled = async (composer, params = {}) => {
   const hasImages = Array.isArray(params.images) && params.images.length > 0;
   const budget = hasImages
-    ? gaussMs(18_000, 3_000, 12_000, 25_000)
-    : gaussMs(8_000, 1_500, 5_000, 12_000);
+    ? sampleGauss(18_000, 3_000, 12_000, 25_000)
+    : sampleGauss(8_000, 1_500, 5_000, 12_000);
   const t0 = Date.now();
   let stoleOnStall = false;
-  while (Date.now() - t0 < budget) {
-    Page.throwIfRemoteAborted();
-    const enabled = findSendButton(composer, { requireEnabled: true });
-    if (enabled) return enabled;
-    // Halfway with no enable → likely backgrounded; steal once then keep waiting.
-    if (!stoleOnStall && Date.now() - t0 > budget * 0.45) {
-      stoleOnStall = true;
-      await H.focusTab({ stealOsFocus: true });
-      try {
-        composer?.focus?.();
-      } catch {
-        /* ignore */
+  const enabled = await pollUntil({
+    signal: Page.getRemoteAbortSignal(),
+    deadlineMs: budget,
+    mean: 320,
+    sigma: 80,
+    lo: 160,
+    hi: 560,
+    onTick: async () => {
+      Page.throwIfRemoteAborted();
+      // Halfway with no enable → likely backgrounded; steal once then keep waiting.
+      if (!stoleOnStall && Date.now() - t0 > budget * 0.45) {
+        stoleOnStall = true;
+        await H.focusTab({ stealOsFocus: true });
+        try {
+          composer?.focus?.();
+        } catch {
+          /* ignore */
+        }
       }
-    }
-    await gSleep(320, 80, 160, 560);
-  }
+    },
+    sample: () => findSendButton(composer, { requireEnabled: true }),
+  });
+  if (enabled) return enabled;
   const disabled = findSendButton(composer, { requireEnabled: false });
   if (disabled && !sendButtonEnabled(disabled)) {
     throw Object.assign(new Error("send button stayed disabled"), {
@@ -1048,14 +1064,15 @@ const isGenerating = () => {
     'button[aria-label*="Stop" i], button[aria-label*="stop generating" i]'
   );
   if (stop && !stop.disabled) return true;
+  // Stop-primary: do not treat sticky Thoughts chrome ([class*=thinking|thought]) as live gen.
   if (
     document.querySelector(
-      '[aria-label*="Generating" i], .generating, [data-generating], [data-test-id*="thinking" i], [class*="thinking" i], [class*="thought" i]'
+      '[aria-label*="Generating" i], .generating, [data-generating]'
     )
   ) {
     return true;
   }
-  // Pre-token thinking copy / Thoughts panel (English UI).
+  // Pre-token thinking copy / Thoughts panel (English UI) — only while Stop copy is present.
   const probe = document.body?.innerText?.slice?.(-4000) || "";
   if (/\b(thinking|thoughts?|reasoning)\b/i.test(probe) && /stop generating/i.test(probe)) {
     return true;
@@ -1080,6 +1097,58 @@ const responseTextLen = () => {
     return (fallback[fallback.length - 1].innerText || "").length;
   }
   return 0;
+};
+
+const thinkingNodeHint = (el) => {
+  if (!el || el.nodeType !== 1) return false;
+  const tag = el.tagName || "";
+  if (/^(SCRIPT|STYLE|BUTTON|SVG|PATH|INPUT|TEXTAREA)$/i.test(tag)) return false;
+  const cls = typeof el.className === "string" ? el.className : "";
+  const testId = el.getAttribute?.("data-test-id") || "";
+  const aria = el.getAttribute?.("aria-label") || "";
+  return /thought|thinking/i.test(`${tag} ${cls} ${testId} ${aria}`);
+};
+
+/** Length of the thoughts/thinking panel beside the latest answer (not the answer body). */
+const thinkingTextLen = () => {
+  const models = document.querySelectorAll("model-response");
+  const host = models.length ? models[models.length - 1] : latestModelResponseEl();
+  if (!host) return 0;
+  const answer = host.querySelector?.(
+    "model-response-content, .model-response-text, .response-content, message-content"
+  );
+  const pools = [];
+  const parent = host.parentElement;
+  if (parent) {
+    for (const sib of parent.children) {
+      if (sib !== host) pools.push(sib);
+    }
+  }
+  const container = host.querySelector?.(".response-container") || host;
+  for (const child of container.children || []) {
+    if (answer && (child === answer || child.contains(answer))) continue;
+    pools.push(child);
+  }
+  const found = [];
+  const consider = (el) => {
+    if (!el || el === answer || (answer && answer.contains(el))) return;
+    if (thinkingNodeHint(el)) found.push(el);
+  };
+  for (const pool of pools) {
+    consider(pool);
+    if (pool.querySelectorAll) {
+      for (const el of pool.querySelectorAll("*")) consider(el);
+    }
+  }
+  const outer = found.filter((el) => !found.some((other) => other !== el && other.contains(el)));
+  let n = 0;
+  const seen = new Set();
+  for (const el of outer) {
+    if (seen.has(el)) continue;
+    seen.add(el);
+    n += (el.textContent || "").length;
+  }
+  return n;
 };
 
 const RESPONSE_INNER_SEL =
@@ -1167,7 +1236,7 @@ const readLastReplyHuman = async ({ reason } = {}) => {
     if (reason === "post_extract") {
       await H.betweenActions();
       if (rect.bottom > safe) {
-        const delta = Math.round(gaussMs(260, 70, 140, 420));
+        const delta = Math.round(sampleGauss(260, 70, 140, 420));
         await H.humanScrollInRoot(H.resolveScrollRoot(el), delta);
       }
       return;
@@ -1178,7 +1247,7 @@ const readLastReplyHuman = async ({ reason } = {}) => {
     await H.scrollIntoViewHuman(el);
     const after = el.getBoundingClientRect();
     if (after.height > vh * 0.7 && after.bottom > safe) {
-      const delta = Math.round(gaussMs(340, 90, 180, 520));
+      const delta = Math.round(sampleGauss(340, 90, 180, 520));
       await H.humanScrollInRoot(H.resolveScrollRoot(el), delta);
     }
     await gSleep(160, 45, 80, 300);
@@ -1198,14 +1267,13 @@ const generationProgressSignals = () => {
       ".partial-response",
       '[class*="streaming" i]',
       '[class*="generating" i]',
-      '[class*="thinking" i]',
-      '[data-test-id*="thinking" i]',
+      // Sticky Thoughts chrome is not busy — keep streaming/progress only.
       '[class*="progress" i]',
       "mat-progress-spinner",
       '[role="progressbar"]',
     ].join(", ")
   );
-  return { gen, len, busy, active: gen || busy };
+  return { gen, len, busy, active: gen || busy, thinking_len: thinkingTextLen() };
 };
 
 const scrapeDomTurns = () => {
@@ -1233,21 +1301,39 @@ const scrapeDomTurns = () => {
 };
 
 const MIN_SUBSTANTIVE_RESPONSE = 200;
+/** One-word / tiny smoke replies — fast quiet when Stop is gone. */
+const TINY_RESPONSE = 40;
 
 const createGenerationWaitState = (timeoutMs) => {
   const start = Date.now();
+  const baselineLen = responseTextLen();
+  const baselineModels = document.querySelectorAll("model-response").length;
   return {
     start,
     idleLimitMs: timeoutMs,
     hardLimitMs: timeoutMs,
+    // Stop-lit substantive quiet stays 12–25s; tiny/mid !gen bodies use shorter budgets.
     quietLimitMs: Math.min(25_000, Math.max(12_000, Math.floor(timeoutMs * 0.2))),
+    // Tiny finished replies (!gen, body < 40) — ~2–4s.
+    shortQuietMs: sampleGauss(2800, 400, 2000, 4000),
+    // Mid finished replies (!gen, 40..199) — pause room for multi-sentence streams.
+    midQuietMs: sampleGauss(9000, 1200, 7000, 12_000),
     // Flat-answer nudge: first fire ~60s without len growth; then cooldown ~50s.
-    nudgeAfterMs: gaussMs(60_000, 4_000, 55_000, 70_000),
-    nudgeCooldownMs: gaussMs(52_000, 4_000, 45_000, 60_000),
+    nudgeAfterMs: sampleGauss(60_000, 4_000, 55_000, 70_000),
+    nudgeCooldownMs: sampleGauss(52_000, 4_000, 45_000, 60_000),
     sawGen: false,
-    peakLen: 0,
+    baselineLen,
+    baselineModels,
+    peakLen: baselineLen,
+    peakThinking: 0,
     stable: 0,
     lastLen: -1,
+    lastThinking: -1,
+    lastPollAt: start,
+    lastPollGapMs: 0,
+    slowPollStreak: 0,
+    hiddenQuietFocused: false,
+    hiddenOsStolen: false,
     lastScrollAt: 0,
     scrollCooldownMs: 0,
     lenAtLastScroll: -1,
@@ -1276,16 +1362,26 @@ const createGenerationWaitState = (timeoutMs) => {
 
 /**
  * Quiet bail: substantive text, or no longer generating.
- * Tiny plateau (~53) while Stop is lit keeps waiting; sticky aria-busy alone
- * must not block a short finished reply forever (gate on `gen`, not broad busy).
+ * Tiny plateau while Stop is lit keeps waiting; sticky aria-busy alone must
+ * not block a finished reply (gate on `gen`, not broad busy).
+ * !gen budgets: tiny (<40) → shortQuietMs; mid (<200) → midQuietMs; else full.
  */
 const shouldQuietBail = (state, bodyLen, { gen, active }, now, elapsed) => {
   if (!state.sawGen || elapsed < state.minWaitMs) return false;
-  if (now - state.lastLenChangeAt < state.quietLimitMs) return false;
+  const silence = now - state.lastLenChangeAt;
+  const tinyFinished = !gen && bodyLen > 0 && bodyLen < TINY_RESPONSE;
+  const midFinished =
+    !gen && bodyLen >= TINY_RESPONSE && bodyLen < MIN_SUBSTANTIVE_RESPONSE;
+  const quietNeeded = tinyFinished
+    ? state.shortQuietMs
+    : midFinished
+      ? state.midQuietMs
+      : state.quietLimitMs;
+  if (silence < quietNeeded) return false;
   if (!active) return true;
   if (bodyLen >= MIN_SUBSTANTIVE_RESPONSE) return true;
-  // Short reply + sticky busy class but Stop gone → allow quiet exit.
-  if (!gen && bodyLen > 0) return true;
+  // Finished reply + sticky busy but Stop gone → allow quiet exit.
+  if (tinyFinished || midFinished) return true;
   // Near hard wall, accept a short plateau rather than cancel mid-wait.
   if (state.hardLimitMs - elapsed < 8000 && bodyLen > 0 && !gen) return true;
   return false;
@@ -1308,8 +1404,8 @@ const maybeScrollDuringGeneration = async (state, bodyLen, active) => {
   const pollSpike = state.lastLen >= 0 && bodyLen - state.lastLen > 60;
   if (tailBelow && (grewSinceScroll || pollSpike) && now - state.lastScrollAt >= state.scrollCooldownMs) {
     state.scrollCooldownMs = active
-      ? gaussMs(900, 200, 500, 1400)
-      : gaussMs(3000, 700, 2000, 4000);
+      ? sampleGauss(900, 200, 500, 1400)
+      : sampleGauss(3000, 700, 2000, 4000);
     const scrollRes = await readLastReplyHuman({ reason: "mid_stream" });
     state.lastScrollAt = Date.now();
     state.lenAtLastScroll = bodyLen;
@@ -1334,7 +1430,15 @@ const generationSettled = (state, bodyLen, active, elapsed) => {
       state.sawGen = true;
       state.markProgress();
       state.stable = 0;
-    } else if (state.lastLen >= 0 && bodyLen > 80 && Math.abs(bodyLen - state.lastLen) < 40) {
+    } else if (
+      // Prior-turn text must not look like a finished empty wait — only when
+      // no new model-response and length never moved past the pre-submit baseline.
+      state.lastLen >= 0 &&
+      bodyLen <= state.baselineLen &&
+      document.querySelectorAll("model-response").length <= state.baselineModels &&
+      bodyLen > 80 &&
+      Math.abs(bodyLen - state.lastLen) < 40
+    ) {
       state.stable += 1;
       if (state.stable >= 8) return "empty";
     } else {
@@ -1347,7 +1451,7 @@ const generationSettled = (state, bodyLen, active, elapsed) => {
 const emitGenerationDelta = (
   onProgress,
   state,
-  { gen, busy, bodyLen, elapsed, now, tailEl, tailGap }
+  { gen, busy, bodyLen, thinkingLen, elapsed, now, tailEl, tailGap }
 ) => {
   if (typeof onProgress !== "function") return;
   try {
@@ -1356,6 +1460,7 @@ const emitGenerationDelta = (
       generating: !!(gen || busy),
       elapsed_ms: elapsed,
       response_len: bodyLen,
+      thinking_len: thinkingLen || 0,
       // Answer progress only — Stop-lit thinking does not reset this.
       idle_ms: now - state.lastProgressAt,
       activity_ms: now - state.lastActivityAt,
@@ -1376,11 +1481,27 @@ const emitGenerationDelta = (
 };
 
 /**
- * After ~60s with no answer-length growth: human scrolls + wander (no OS focus steal).
+ * After ~60s with no answer-length growth: human scrolls + wander.
+ * Visible flat_answer does not steal OS focus. Hidden: one quiet tab activate,
+ * then a single OS steal only if later poll gaps stay slower than ~2s.
  * Does not markProgress() — hard timeout still wins on a true hang.
  */
 const maybeFlatAnswerNudge = async (state, bodyLen) => {
   const now = Date.now();
+  if (
+    state.hiddenQuietFocused &&
+    !state.hiddenOsStolen &&
+    document.visibilityState !== "visible" &&
+    state.lastPollGapMs > 2000 &&
+    state.slowPollStreak >= 2
+  ) {
+    state.hiddenOsStolen = true;
+    try {
+      await H.focusTab({ stealOsFocus: true });
+    } catch {
+      /* ignore */
+    }
+  }
   if (now - state.start < state.nudgeAfterMs) return false;
   if (now - state.lastLenChangeAt < state.nudgeAfterMs) return false;
   if (state.lastNudgeAt && now - state.lastNudgeAt < state.nudgeCooldownMs) return false;
@@ -1418,20 +1539,38 @@ const maybeFlatAnswerNudge = async (state, bodyLen) => {
     /* ignore */
   }
 
+  const hidden = document.visibilityState !== "visible";
   state.pendingNudge = {
-    reason: document.visibilityState === "visible" ? "flat_answer" : "flat_answer_hidden",
+    reason: hidden ? "flat_answer_hidden" : "flat_answer",
     scroll_applied: scrollApplied,
   };
+  // Quiet activate once when the nudge is flat_answer_hidden. Do not steal here.
+  if (hidden && !state.hiddenQuietFocused) {
+    state.hiddenQuietFocused = true;
+    try {
+      await H.focusTab({ stealOsFocus: false });
+    } catch {
+      /* ignore */
+    }
+  }
   return true;
 };
 
 const waitForGenerationEnd = async (timeoutMs, onProgress) => {
   const state = createGenerationWaitState(timeoutMs);
+  const abortedExit = () => state.finish({ timedOut: true, aborted: true });
 
+  try {
   while (true) {
-    Page.throwIfRemoteAborted();
+    if (Page.isRemoteAborted()) return abortedExit();
     const now = Date.now();
+    const pollGap = now - state.lastPollAt;
+    state.lastPollAt = now;
+    state.lastPollGapMs = pollGap;
+    if (pollGap > 2000) state.slowPollStreak += 1;
+    else state.slowPollStreak = 0;
     const elapsed = now - state.start;
+    // Hard cap stays. Idle uses the same budget but only real growth resets it.
     if (elapsed >= state.hardLimitMs) break;
     if (now - state.lastProgressAt >= state.idleLimitMs) break;
 
@@ -1439,38 +1578,88 @@ const waitForGenerationEnd = async (timeoutMs, onProgress) => {
       throw Object.assign(new Error("captcha /sorry page"), { captcha: true });
     }
 
-    const { gen, len: bodyLen, busy, active } = generationProgressSignals();
-    if (bodyLen > state.peakLen) state.peakLen = bodyLen;
+    const {
+      gen,
+      len: bodyLen,
+      busy,
+      active,
+      thinking_len: thinkingLen,
+    } = generationProgressSignals();
+    const modelCount = document.querySelectorAll("model-response").length;
+    // New reply mounted or prior peak collapsed into a short body → re-arm quiet clocks.
+    const newReplyMounted = modelCount > state.baselineModels;
+    const shortCollapse =
+      bodyLen > 0 &&
+      bodyLen < MIN_SUBSTANTIVE_RESPONSE &&
+      state.peakLen - bodyLen > 40;
+    if (newReplyMounted || shortCollapse) {
+      state.peakLen = bodyLen;
+      state.markProgress();
+      state.lastLenChangeAt = now;
+      state.stable = 0;
+      if (newReplyMounted) state.baselineModels = modelCount;
+    } else if (bodyLen > state.peakLen) {
+      state.peakLen = bodyLen;
+    }
+    if (thinkingLen > state.peakThinking) state.peakThinking = thinkingLen;
     if (active) {
       state.sawGen = true;
       state.stable = 0;
       state.lastActivityAt = now;
     }
-    if (state.lastLen >= 0 && Math.abs(bodyLen - state.lastLen) > 15) {
+    // lastLen <= 0 arms shortQuietMs when the first non-empty body appears ("pong").
+    const bodyGrew =
+      state.lastLen <= 0 ? bodyLen > 0 : bodyLen > state.lastLen + 15;
+    const thinkGrew =
+      state.lastThinking < 0 ? thinkingLen > 0 : thinkingLen > state.lastThinking + 15;
+    // Growth only. A shrink (thoughts UI collapsing) must not reset idle.
+    // Short finished bodies (!gen, body present): think-only growth must not
+    // reset quiet/idle — Thoughts chrome animating after Stop is gone.
+    const resetQuietOnThink = gen || bodyLen === 0;
+    if (bodyGrew || (thinkGrew && resetQuietOnThink)) {
       state.markProgress();
       state.lastLenChangeAt = now;
       state.stable = 0;
-    } else if (state.lastLen < 0 && bodyLen > 0) {
-      state.markProgress();
-      state.lastLenChangeAt = now;
     }
 
     if (shouldQuietBail(state, bodyLen, { gen, active }, now, elapsed)) {
       await gSleep(850, 180, 450, 1400);
-      // Brief re-wait if still active and length grows after quiet exit.
-      if (active) {
+      // Re-sample after confirm sleep — Stop may still be lit or body still growing.
+      const confirm = generationProgressSignals();
+      if (
+        confirm.gen ||
+        confirm.len > bodyLen + 15 ||
+        (confirm.thinking_len || 0) > thinkingLen + 15
+      ) {
+        state.lastLen = confirm.len;
+        state.lastThinking = confirm.thinking_len || 0;
+        if (confirm.len > state.peakLen) state.peakLen = confirm.len;
+        state.markProgress();
+        state.lastLenChangeAt = Date.now();
+        state.stable = 0;
+        continue;
+      }
+      // Re-wait only when still active and Stop/gen may continue streaming.
+      // Flat tiny finish (!gen, body < 40) skips the 2.5–7s pad.
+      const flatShortFinish =
+        !confirm.gen && confirm.len > 0 && confirm.len < TINY_RESPONSE;
+      if (confirm.active && !flatShortFinish) {
         const peakAtQuiet = state.peakLen;
+        const thinkAtQuiet = state.peakThinking;
         const reWaitUntil = Math.min(
           state.start + state.hardLimitMs,
-          Date.now() + gaussMs(4500, 800, 2500, 7000)
+          Date.now() + sampleGauss(4500, 800, 2500, 7000)
         );
         let grew = false;
         while (Date.now() < reWaitUntil) {
-          Page.throwIfRemoteAborted();
+          if (Page.isRemoteAborted()) return abortedExit();
           const again = generationProgressSignals();
-          if (again.len > peakAtQuiet + 40) {
+          const thinkAgain = again.thinking_len || 0;
+          if (again.len > peakAtQuiet + 40 || thinkAgain > thinkAtQuiet + 40) {
             state.peakLen = Math.max(state.peakLen, again.len);
+            state.peakThinking = Math.max(state.peakThinking, thinkAgain);
             state.lastLen = again.len;
+            state.lastThinking = thinkAgain;
             state.markProgress();
             state.lastLenChangeAt = Date.now();
             grew = true;
@@ -1480,11 +1669,12 @@ const waitForGenerationEnd = async (timeoutMs, onProgress) => {
             break;
           }
           if (!again.active) break;
-          await H.sleep(H.gaussianDelay(450, 100, 250, 800));
+          await H.sleep(H.sampleGauss(450, 100, 250, 800));
         }
         const after = generationProgressSignals();
         if (grew && after.active && Date.now() - state.start < state.hardLimitMs) {
           state.lastLen = after.len;
+          state.lastThinking = after.thinking_len || 0;
           continue;
         }
         if (grew && !after.active) {
@@ -1497,7 +1687,21 @@ const waitForGenerationEnd = async (timeoutMs, onProgress) => {
     const { tailEl, tailGap } = await maybeScrollDuringGeneration(state, bodyLen, active);
     const settled = generationSettled(state, bodyLen, active, elapsed);
     if (settled === "done") {
-      await gSleep(1600, 350, 900, 2800);
+      if (state.peakLen < TINY_RESPONSE) {
+        await gSleep(500, 120, 300, 900);
+      } else {
+        await gSleep(1600, 350, 900, 2800);
+      }
+      const afterDone = generationProgressSignals();
+      if (afterDone.gen || afterDone.len > bodyLen + 15) {
+        state.lastLen = afterDone.len;
+        state.lastThinking = afterDone.thinking_len || 0;
+        if (afterDone.len > state.peakLen) state.peakLen = afterDone.len;
+        state.markProgress();
+        state.lastLenChangeAt = Date.now();
+        state.stable = 0;
+        continue;
+      }
       return state.finish();
     }
     if (settled === "empty") {
@@ -1506,8 +1710,9 @@ const waitForGenerationEnd = async (timeoutMs, onProgress) => {
     }
 
     state.lastLen = bodyLen;
+    state.lastThinking = thinkingLen;
     await maybeFlatAnswerNudge(state, bodyLen);
-    if (elapsed > gaussMs(2100, 400, 1200, 3500) && Math.random() < 0.12) {
+    if (elapsed > sampleGauss(2100, 400, 1200, 3500) && Math.random() < 0.12) {
       try {
         await H.wanderPointer();
       } catch {
@@ -1518,12 +1723,18 @@ const waitForGenerationEnd = async (timeoutMs, onProgress) => {
       gen,
       busy,
       bodyLen,
+      thinkingLen,
       elapsed,
       now: Date.now(),
       tailEl,
       tailGap,
     });
-    await H.sleep(H.gaussianDelay(450, 100, 250, 800));
+    await H.sleep(H.sampleGauss(450, 100, 250, 800));
+  }
+  } catch (err) {
+    if (err?.captcha) throw err;
+    if (err?.cancelled || err?.aborted || Page.isRemoteAborted()) return abortedExit();
+    throw err;
   }
   await gSleep(850, 180, 450, 1400);
   return state.finish({ timedOut: true });
@@ -1665,7 +1876,7 @@ const extractTurnsWithRetry = async (
         if (Date.now() - start > timeoutMs - 2000) throw err;
       }
     }
-    await H.sleep(H.gaussianDelay(2200, 400, 1400, 3500));
+    await H.sleep(H.sampleGauss(2200, 400, 1400, 3500));
   }
   const dom = scrapeDomTurns();
   if (preferDomByText(dom, last.turns || [], promptText, needleScope)) {
@@ -1778,7 +1989,7 @@ const remoteSearchMessages = async (params) => {
       try {
         await H.humanScrollInRoot(
           chatRoot,
-          -Math.round(gaussMs(320, 80, 160, 480))
+          -Math.round(sampleGauss(320, 80, 160, 480))
         );
       } catch {
         /* ignore */
@@ -1921,6 +2132,8 @@ const ensureNewChat = async ({ debug = false } = {}) => {
     return isBlank();
   };
   if (await confirmBlank()) {
+    // Fresh active:false tab still needs activation before picker/compose.
+    await H.focusTab({ stealOsFocus: false });
     return { ok: true, skipped: true, conversation_id: conversationIdFromUrl() };
   }
 
@@ -1934,8 +2147,8 @@ const ensureNewChat = async ({ debug = false } = {}) => {
   // Tab-active only first; OS steal if blank never arrives.
   await H.focusTab({ stealOsFocus: false });
   await H.humanClick(ctrl);
-  const deadline = Date.now() + gaussMs(9000, 1200, 6000, 14000);
-  const stallAt = Date.now() + gaussMs(4200, 700, 2800, 5500);
+  const deadline = Date.now() + sampleGauss(9000, 1200, 6000, 14000);
+  const stallAt = Date.now() + sampleGauss(4200, 700, 2800, 5500);
   let stoleOnStall = false;
   while (Date.now() < deadline) {
     Page.throwIfRemoteAborted();
@@ -1974,6 +2187,7 @@ const selectModelForQuery = async (params, emit) => {
     return { modelRequested, effortRequested, modelActualLabel };
   }
   Page.throwIfRemoteAborted();
+  await emit(EventType.MODEL_SELECTED, { phase: "opening", model: modelRequested });
   const sel = await Models.selectModelAndEffort(
     modelRequested,
     effortRequested || Effort.MEDIUM,
@@ -2098,13 +2312,19 @@ const submitStarted = (snap) => {
 };
 
 const pollSubmitStart = async (snap, deadlineMs) => {
-  const t0 = Date.now();
-  while (Date.now() - t0 < deadlineMs) {
-    Page.throwIfRemoteAborted();
-    if (submitStarted(snap)) return true;
-    await gSleep(280, 70, 140, 480);
-  }
-  return submitStarted(snap);
+  const ok = await pollUntil({
+    signal: Page.getRemoteAbortSignal(),
+    deadlineMs,
+    mean: 280,
+    sigma: 70,
+    lo: 140,
+    hi: 480,
+    sample: () => {
+      Page.throwIfRemoteAborted();
+      return submitStarted(snap) ? true : null;
+    },
+  });
+  return !!ok || submitStarted(snap);
 };
 
 /** Fallback path = stall → optional steal so CDP click lands. */
@@ -2116,7 +2336,7 @@ const trySendClick = async (composer, send, snap, { steal = true } = {}) => {
     findSendButton(composer, { requireEnabled: true });
   if (!btn) return false;
   await H.humanClick(btn, { forceCdp: true });
-  return pollSubmitStart(snap, gaussMs(3200, 500, 2200, 4200));
+  return pollSubmitStart(snap, sampleGauss(3200, 500, 2200, 4200));
 };
 
 const submitPromptAndWaitForCid = async (composer, text, params, emit) => {
@@ -2153,7 +2373,7 @@ const submitPromptAndWaitForCid = async (composer, text, params, emit) => {
   } catch (err) {
     enterErr = err;
   }
-  let started = await pollSubmitStart(snapBefore, gaussMs(3200, 500, 2200, 4200));
+  let started = await pollSubmitStart(snapBefore, sampleGauss(3200, 500, 2200, 4200));
 
   if (!started) {
     // Enter didn't start generation — steal + Send click.
@@ -2176,7 +2396,7 @@ const submitPromptAndWaitForCid = async (composer, text, params, emit) => {
     } catch {
       /* click next */
     }
-    started = await pollSubmitStart(snapBefore, gaussMs(2800, 400, 2000, 3500));
+    started = await pollSubmitStart(snapBefore, sampleGauss(2800, 400, 2000, 3500));
     if (!started) {
       try {
         started = await trySendClick(composer, send, snapBefore, { steal: false });
@@ -2273,6 +2493,10 @@ const extractQueryTurns = async (id, text, gen, timeoutMs) => {
   });
 };
 
+const isUserTurn = (turn) => turn?.role === TurnRole.USER;
+const isAssistantTurn = (turn) =>
+  turn?.role === TurnRole.GEMINI || turn?.role === TurnRole.MODEL;
+
 const salvageTurnsWithSnap = (
   turns,
   complete,
@@ -2287,27 +2511,26 @@ const salvageTurnsWithSnap = (
   let nextSource = source;
   let hasPrompt = userTurnMatchesPrompt(nextTurns, text, { needleScope: "last-user" });
   let hasAssistant = nextTurns.some(
-    (t) =>
-      (t.role === "gemini" || t.role === "model") && String(t.text || "").trim()
+    (t) => isAssistantTurn(t) && String(t.text || "").trim()
   );
 
   if (
     !hasPrompt &&
     snapUserText &&
-    userTurnMatchesPrompt([{ role: "user", text: snapUserText }], text, {
+    userTurnMatchesPrompt([{ role: TurnRole.USER, text: snapUserText }], text, {
       needleScope: "last-user",
     })
   ) {
     const userMatches = nextTurns.some(
       (t) =>
-        t.role === "user" &&
-        userTurnMatchesPrompt([{ role: "user", text: t.text }], text, {
+        isUserTurn(t) &&
+        userTurnMatchesPrompt([{ role: TurnRole.USER, text: t.text }], text, {
           needleScope: "last-user",
         })
     );
     if (!userMatches) {
       nextTurns = [
-        { role: "user", text: snapUserText, ts_sec: null, ts_nanos: 0 },
+        { role: TurnRole.USER, text: snapUserText, ts_sec: null, ts_nanos: 0 },
         ...nextTurns,
       ];
     }
@@ -2323,7 +2546,7 @@ const salvageTurnsWithSnap = (
   if (!hasAssistant && snapBelongs) {
     nextTurns = [
       ...nextTurns,
-      { role: "gemini", text: snapAssistantText, ts_sec: null, ts_nanos: 0 },
+      { role: TurnRole.GEMINI, text: snapAssistantText, ts_sec: null, ts_nanos: 0 },
     ];
     hasAssistant = true;
     nextComplete = true;
@@ -2333,7 +2556,7 @@ const salvageTurnsWithSnap = (
   }
 
   if (!nextTurns.length || nextComplete === false || !hasPrompt || !hasAssistant) {
-    const users = nextTurns.filter((t) => t.role === "user" && (t.text || "").trim());
+    const users = nextTurns.filter((t) => isUserTurn(t) && (t.text || "").trim());
     const userHead = String(users[users.length - 1]?.text || "").slice(0, 80);
     throw new Error(
       `stale or empty extract after query (turns=${nextTurns.length}, complete=${nextComplete}, ` +
@@ -2341,6 +2564,49 @@ const salvageTurnsWithSnap = (
     );
   }
   return { turns: nextTurns, complete: nextComplete, source: nextSource };
+};
+
+const runQueryGenerationWait = async (timeoutMs, emit) => {
+  let gen;
+  let waitErr = null;
+  try {
+    gen = await waitForGenerationEnd(timeoutMs, (p) => emit(EventType.DELTA, p));
+  } catch (err) {
+    if (err?.captcha) throw err;
+    // Timeout/error during the wait. Salvage a finished server turn before failing.
+    waitErr = err;
+    gen = {
+      sawGen: true,
+      peakLen: responseTextLen(),
+      elapsed_ms: timeoutMs,
+      timedOut: true,
+      aborted: true,
+    };
+  }
+  // Hard/idle exit and broker cancel both continue into snap + extract.
+  if (gen?.aborted || Page.isRemoteAborted()) Page.setRemoteAborted(false);
+  return { gen, waitErr };
+};
+
+const snapQueryDomArtifacts = async () => {
+  let snapUserText = "";
+  try {
+    snapUserText = await snapUserPromptDom();
+  } catch {
+    /* scroll must not drop salvage */
+  }
+  try {
+    await readLastReplyHuman({ reason: "post_done" });
+  } catch {
+    /* optional */
+  }
+  let snapAssistantText = "";
+  try {
+    snapAssistantText = await snapAssistantDom();
+  } catch {
+    /* DOM read must not drop salvage */
+  }
+  return { snapUserText, snapAssistantText };
 };
 
 const remoteQuery = async (params, emit) => {
@@ -2363,20 +2629,19 @@ const remoteQuery = async (params, emit) => {
   let id = await submitPromptAndWaitForCid(composer, text, params, emit);
 
   const timeoutMs = Math.max(15, Math.min(600, Number(params.timeout_s) || 180)) * 1000;
-  const gen = await waitForGenerationEnd(timeoutMs, (p) => emit(EventType.DELTA, p));
-  Page.throwIfRemoteAborted();
-
-  const snapUserText = await snapUserPromptDom();
-  await readLastReplyHuman({ reason: "post_done" });
-  const snapAssistantText = await snapAssistantDom();
+  const { gen, waitErr } = await runQueryGenerationWait(timeoutMs, emit);
+  const { snapUserText, snapAssistantText } = await snapQueryDomArtifacts();
 
   id = conversationIdFromUrl() || id;
   for (let i = 0; i < 20 && !id; i++) {
-    Page.throwIfRemoteAborted();
+    if (Page.isRemoteAborted()) break;
     await gSleep(260, 60, 140, 450);
     id = conversationIdFromUrl();
   }
-  if (!id) throw new Error("conversation id missing after submit");
+  if (!id) {
+    if (waitErr) throw waitErr;
+    throw new Error("conversation id missing after submit");
+  }
 
   const afterLabel = Models.readActiveModelLabel();
   const chipUnreadable = !!(modelRequested && !afterLabel);
@@ -2392,22 +2657,42 @@ const remoteQuery = async (params, emit) => {
     });
   }
 
-  Page.throwIfRemoteAborted();
-  let { turns, complete, source } = await extractQueryTurns(id, text, gen, timeoutMs);
-  Page.throwIfRemoteAborted();
-  ({ turns, complete, source } = salvageTurnsWithSnap(
-    turns,
-    complete,
-    source,
-    text,
-    snapUserText,
-    snapAssistantText,
-    {
-      sawGen: !!gen?.sawGen,
-      peakLen: gen?.peakLen || 0,
-      preSubmitLen,
-    }
-  ));
+  let extracted;
+  try {
+    // Near the hard cap (or after broker cancel) keep extract inside the
+    // salvage window — do not start another full timeout.
+    const nearCap = (gen?.elapsed_ms || 0) > timeoutMs - 20_000;
+    const hurried = !!(gen?.aborted || (gen?.timedOut && nearCap));
+    const extractGen = hurried
+      ? { ...gen, elapsed_ms: Math.max(Number(gen?.elapsed_ms) || 0, timeoutMs - 12_000) }
+      : gen;
+    extracted = await extractQueryTurns(id, text, extractGen, timeoutMs);
+  } catch (err) {
+    if (err?.captcha) throw err;
+    extracted = { turns: scrapeDomTurns(), complete: false, source: ExtractSource.DOM };
+  }
+  let turns = extracted.turns || [];
+  let complete = extracted.complete;
+  let source = extracted.source;
+  try {
+    ({ turns, complete, source } = salvageTurnsWithSnap(
+      turns,
+      complete,
+      source,
+      text,
+      snapUserText,
+      snapAssistantText,
+      {
+        sawGen: !!gen?.sawGen,
+        peakLen: gen?.peakLen || 0,
+        preSubmitLen,
+      }
+    ));
+  } catch (err) {
+    if (err?.captcha) throw err;
+    if (waitErr) throw waitErr;
+    throw err;
+  }
 
   try {
     const skimEl = latestModelResponseEl();
@@ -2516,7 +2801,7 @@ const handleRemoteMessage = (msg, _sender, sendResponse) => {
       const { commandId, kind, params } = msg;
       const genAtStart = Page.generation();
       Page.setRemoteCommandId(commandId || null);
-      Page.setRemoteAborted(false);
+      Page.beginRemoteAbortScope();
       Page.setRemoteActive(true);
       (async () => {
         const stillMine = () => Page.generation() === genAtStart;
@@ -2566,6 +2851,7 @@ const handleRemoteMessage = (msg, _sender, sendResponse) => {
             Page.setRemoteActive(false);
             Page.clearRemoteCommandIdIf(commandId);
             if (stillMine()) Page.setRemoteAborted(false);
+            Page.endRemoteAbortScope();
           }
         }
       })();
@@ -2635,11 +2921,11 @@ if (Page.contentHashActive() === CONTENT_HASH && Page.contentListener()) {
       Page.setLastScheduledCid(id);
       scheduleExtract();
     }
-    const tid = setTimeout(pollUrlChange, gaussMs(5200, 1100, 2800, 9000));
+    const tid = setTimeout(pollUrlChange, sampleGauss(5200, 1100, 2800, 9000));
     csDisposers.pollTimeoutIds.push(tid);
   };
   csDisposers.pollTimeoutIds.push(
-    setTimeout(pollUrlChange, gaussMs(2800, 700, 1200, 5000))
+    setTimeout(pollUrlChange, sampleGauss(2800, 700, 1200, 5000))
   );
 
   csDisposers.popstate = scheduleExtract;

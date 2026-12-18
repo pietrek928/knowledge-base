@@ -3,7 +3,7 @@
  * Prefers chrome.debugger trusted input (isTrusted: true) via the background;
  * falls back to improved synthetic DOM events if debugger is unavailable.
  */
-import { TrustedAction, MsgType, gaussMs } from "../shared/constants.js";
+import { TrustedAction, MsgType, sampleGauss, Gauss } from "../shared/constants.js";
 import { getRemoteCommandId, pageCursor } from "../content/page_state.js";
 import {
   normalizePrompt,
@@ -16,10 +16,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const rand = (min, max) => min + Math.random() * (max - min);
 
-const gaussianDelay = (mean, sigma, min, max) => gaussMs(mean, sigma, min, max);
-
 const betweenActions = async () => {
-  await sleep(gaussianDelay(450, 120, 200, 800));
+  await sleep(sampleGauss(Gauss.betweenActions));
 };
 
 // Persist cursor across actions (avoid teleporting ±80px each click).
@@ -49,8 +47,8 @@ const callTrusted = async (action, payload = {}) => {
 
 /**
  * Focus helper for human actions.
- * @param {{ stealOsFocus?: boolean }} [opts] — false (default): no-op on SW
- *   (background tabs stay background). true: activate tab + OS window — stalls only.
+ * @param {{ stealOsFocus?: boolean }} [opts] — false (default): activate tab only
+ *   (no OS window focus). true: activate tab + OS window — stalls only.
  */
 const focusTab = async ({ stealOsFocus = false } = {}) => {
   try {
@@ -62,15 +60,15 @@ const focusTab = async ({ stealOsFocus = false } = {}) => {
   } catch (err) {
     return { ok: false, error: String(err?.message ?? err) };
   }
+  // Wait until the document is visible (activate/steal is async across processes).
+  const t0 = Date.now();
+  while (document.visibilityState !== "visible" && Date.now() - t0 < 2500) {
+    await sleep(sampleGauss(120, 35, 60, 220));
+  }
   if (stealOsFocus) {
-    // Wait until the document is visible (stealOsFocus is async across processes).
-    const t0 = Date.now();
-    while (document.visibilityState !== "visible" && Date.now() - t0 < 2500) {
-      await sleep(gaussianDelay(120, 35, 60, 220));
-    }
-    await sleep(gaussianDelay(180, 50, 80, 320));
+    await sleep(sampleGauss(180, 50, 80, 320));
   } else {
-    await sleep(gaussianDelay(80, 25, 40, 150));
+    await sleep(sampleGauss(80, 25, 40, 150));
   }
   return { ok: true, visible: document.visibilityState === "visible" };
 };
@@ -156,7 +154,7 @@ const dispatchPointer = (el, type, x, y, buttons, prev) => {
 };
 
 const humanScroll = async (deltaY) => {
-  const cap = gaussianDelay(520, 120, 240, 720);
+  const cap = sampleGauss(520, 120, 240, 720);
   const sign = deltaY === 0 ? 1 : Math.sign(deltaY);
   const mag = Math.min(Math.abs(deltaY), cap);
   const total = sign * mag;
@@ -190,7 +188,7 @@ const humanScroll = async (deltaY) => {
         clientY: cur.y,
       })
     );
-    await sleep(gaussianDelay(40, 12, 16, 80));
+    await sleep(sampleGauss(40, 12, 16, 80));
   }
 };
 
@@ -243,7 +241,7 @@ const scrollIntoViewHuman = async (el) => {
     const delta = mid - targetY;
     if (Math.abs(delta) <= 40) return;
     await humanScroll(delta);
-    if (iter < 2) await sleep(gaussianDelay(320, 90, 160, 640));
+    if (iter < 2) await sleep(sampleGauss(320, 90, 160, 640));
   }
 };
 
@@ -254,10 +252,10 @@ const scrollIntoViewHuman = async (el) => {
 const humanScrollNudge = async (root) => {
   const target = root || resolveScrollRoot(document.body);
   const upFirst = Math.random() < 0.55;
-  const a = Math.round(gaussianDelay(180, 50, 90, 320));
-  const b = Math.round(gaussianDelay(220, 60, 110, 380));
+  const a = Math.round(sampleGauss(180, 50, 90, 320));
+  const b = Math.round(sampleGauss(220, 60, 110, 380));
   await humanScrollInRoot(target, upFirst ? -a : a);
-  await sleep(gaussianDelay(220, 60, 100, 400));
+  await sleep(sampleGauss(220, 60, 100, 400));
   await humanScrollInRoot(target, upFirst ? b : -b);
 };
 
@@ -294,16 +292,22 @@ const humanClick = async (el, opts = {}) => {
     );
   }
 
-  let prev = { x: cur.x, y: cur.y };
-  for (const p of path) {
-    const target = document.elementFromPoint(p.x, p.y) || el;
-    dispatchPointer(target, "pointermove", p.x, p.y, 0, prev);
-    prev = p;
-    await sleep(gaussianDelay(12, 4, 6, 28));
+  // Hidden or unfocused tab: Chrome clamps timers (≥1s/point). Skip the bezier
+  // walk so a failed picker open does not burn minutes — one direct click,
+  // then return so callers (openPicker) can steal focus and retry.
+  const skipWalk = document.visibilityState !== "visible" || !document.hasFocus();
+  if (!skipWalk) {
+    let prev = { x: cur.x, y: cur.y };
+    for (const p of path) {
+      const target = document.elementFromPoint(p.x, p.y) || el;
+      dispatchPointer(target, "pointermove", p.x, p.y, 0, prev);
+      prev = p;
+      await sleep(sampleGauss(12, 4, 6, 28));
+    }
+    await sleep(sampleGauss(50, 15, 30, 80));
   }
-  await sleep(gaussianDelay(50, 15, 30, 80));
-  dispatchPointer(el, "pointerdown", x, y, 1, prev);
-  await sleep(gaussianDelay(70, 20, 40, 120));
+  dispatchPointer(el, "pointerdown", x, y, 1, { x, y });
+  if (!skipWalk) await sleep(sampleGauss(70, 20, 40, 120));
   dispatchPointer(el, "pointerup", x, y, 0, { x, y });
   const scr = screenXY(x, y);
   el.dispatchEvent(
@@ -471,7 +475,7 @@ const fireKeyPairFallback = async (el, ch) => {
       shiftKey: !!meta.shiftKey,
     })
   );
-  await sleep(gaussianDelay(55, 15, 35, 110));
+  await sleep(sampleGauss(55, 15, 35, 110));
   el.dispatchEvent(
     new KeyboardEvent("keyup", {
       key: meta.key,
@@ -514,13 +518,13 @@ const clearComposerSync = (el, isCE) => {
 /** Clear Quill/CE; if text remains after a tick, one CDP select-all + Backspace. */
 const clearComposer = async (el, isCE) => {
   clearComposerSync(el, isCE);
-  await sleep(gaussianDelay(90, 25, 40, 180));
+  await sleep(sampleGauss(90, 25, 40, 180));
   if (!normalizePrompt(composerText(el))) return;
   focusEl(el);
   selectAllIn(el);
   const wiped = await callTrusted(TrustedAction.KEY, keyMeta("Backspace"));
   if (wiped?.ok) {
-    await sleep(gaussianDelay(80, 20, 40, 160));
+    await sleep(sampleGauss(80, 20, 40, 160));
     return;
   }
   // Last resort without Enter: empty insert after select-all.
@@ -533,14 +537,14 @@ const waitComposerHasPrompt = async (el, full) => {
   let grewExtra = false;
   for (let i = 0; i < 4; i++) {
     if (composerHasPrompt(el, full)) return true;
-    await sleep(gaussianDelay(220, 60, 100, 420));
+    await sleep(sampleGauss(220, 60, 100, 420));
     const len = normalizePrompt(composerText(el)).length;
     if (len > lastLen) {
       lastLen = len;
       if (!grewExtra) {
         grewExtra = true;
         // One extra sample while Quill is still painting.
-        await sleep(gaussianDelay(280, 70, 120, 500));
+        await sleep(sampleGauss(280, 70, 120, 500));
         if (composerHasPrompt(el, full)) return true;
         lastLen = normalizePrompt(composerText(el)).length;
       }
@@ -551,9 +555,9 @@ const waitComposerHasPrompt = async (el, full) => {
 
 const buildTypeDelays = (chars) =>
   chars.map((_, i) => {
-    let d = gaussianDelay(75, 25, 40, 140);
-    if (i > 0 && i % Math.floor(rand(8, 14)) === 0) d += gaussianDelay(280, 80, 150, 550);
-    if (".?!,".includes(chars[i])) d += gaussianDelay(160, 50, 80, 320);
+    let d = sampleGauss(75, 25, 40, 140);
+    if (i > 0 && i % Math.floor(rand(8, 14)) === 0) d += sampleGauss(280, 80, 150, 550);
+    if (".?!,".includes(chars[i])) d += sampleGauss(160, 50, 80, 320);
     return Math.round(d);
   });
 
@@ -597,7 +601,7 @@ const recoverPasteStallAfterSteal = async (el, full, pastePart) => {
     const remChars = Array.from(pastePart);
     await callTrusted(TrustedAction.TYPE, {
       text: pastePart,
-      delays: remChars.map(() => Math.round(gaussianDelay(55, 18, 30, 110))),
+      delays: remChars.map(() => Math.round(sampleGauss(55, 18, 30, 110))),
     });
     if (await waitComposerHasPrompt(el, full)) return;
   }
@@ -614,7 +618,7 @@ const recoverPasteStallAfterSteal = async (el, full, pastePart) => {
 const recoverCdpStallFullPaste = async (el, isCE, full) => {
   // Do not clear while Quill is still growing.
   const lenBefore = normalizePrompt(composerText(el)).length;
-  await sleep(gaussianDelay(200, 50, 100, 380));
+  await sleep(sampleGauss(200, 50, 100, 380));
   const lenAfter = normalizePrompt(composerText(el)).length;
   if (lenAfter > lenBefore) {
     if (await waitComposerHasPrompt(el, full)) return;
@@ -644,7 +648,7 @@ const recoverUnexpectedMiss = async (el, isCE, full, primary) => {
 const humanType = async (el, text) => {
   if (!el) throw new Error("humanType: missing element");
   await humanClick(el);
-  await sleep(gaussianDelay(180, 50, 100, 350));
+  await sleep(sampleGauss(180, 50, 100, 350));
   el.focus();
 
   const isCE = el.isContentEditable || el.getAttribute("contenteditable") === "true";
@@ -731,7 +735,7 @@ const humanPasteImage = async (el, image) => {
     throw new Error("humanPasteImage: missing data_base64");
   }
   await humanClick(el);
-  await sleep(gaussianDelay(160, 45, 80, 300));
+  await sleep(sampleGauss(160, 45, 80, 300));
   focusEl(el);
   const trusted = await callTrusted(TrustedAction.PASTE, {
     image: {
@@ -765,14 +769,14 @@ const wanderPointer = async () => {
     const target = document.elementFromPoint(p.x, p.y) || document.body;
     dispatchPointer(target, "pointermove", p.x, p.y, 0, prev);
     prev = p;
-    await sleep(gaussianDelay(14, 5, 8, 30));
+    await sleep(sampleGauss(14, 5, 8, 30));
   }
 };
 
 export {
   sleep,
   rand,
-  gaussianDelay,
+  sampleGauss,
   betweenActions,
   humanScroll,
   resolveScrollRoot,

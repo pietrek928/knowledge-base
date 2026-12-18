@@ -10,7 +10,7 @@ import {
   CommandStatus,
   ExtractSource,
   MsgType,
-  gaussMs,
+  sampleGauss,
 } from "../shared/constants.js";
 
 const CONTENT_FILES = ["build-meta.js", "content.js"];
@@ -210,14 +210,12 @@ const healthOk = async () => {
   }
 };
 
-const gaussian = (mean, sigma, min, max) => gaussMs(mean, sigma, min, max);
-
 const sleep = (ms) => {
   return new Promise((r) => setTimeout(r, ms));
 };
 
 /** Sleep a Gaussian duration (never a flat constant). */
-const sleepGauss = (mean, sigma, min, max) => sleep(gaussian(mean, sigma, min, max));
+const sleepGauss = (mean, sigma, min, max) => sleep(sampleGauss(mean, sigma, min, max));
 
 /** @type {Set<number>} */
 const debuggerSessions = new Set();
@@ -427,7 +425,7 @@ const trustedMovePath = async (tabId, path, commandId) => {
       },
       cid
     );
-    await sleep(gaussian(12, 4, 6, 28));
+    await sleep(sampleGauss(12, 4, 6, 28));
   }
 };
 
@@ -436,7 +434,7 @@ const trustedClick = async (tabId, { path, x, y }, commandId) => {
   assertCdpNotAborted(cid);
   if (!(await debuggerAttach(tabId))) return false;
   if (path?.length) await trustedMovePath(tabId, path, cid);
-  await sleep(gaussian(50, 15, 30, 80));
+  await sleep(sampleGauss(50, 15, 30, 80));
   assertCdpNotAborted(cid);
   await dbg(
     tabId,
@@ -450,7 +448,7 @@ const trustedClick = async (tabId, { path, x, y }, commandId) => {
     },
     cid
   );
-  await sleep(gaussian(70, 20, 40, 120));
+  await sleep(sampleGauss(70, 20, 40, 120));
   assertCdpNotAborted(cid);
   await dbg(
     tabId,
@@ -475,7 +473,7 @@ const trustedType = async (tabId, { text, delays }, commandId) => {
   for (let i = 0; i < chars.length; i++) {
     assertCdpNotAborted(cid);
     const ch = chars[i];
-    const delay = (delays && delays[i]) || Math.round(gaussian(75, 25, 40, 140));
+    const delay = (delays && delays[i]) || Math.round(sampleGauss(75, 25, 40, 140));
     if (ch === "\n" || ch === "\r") {
       // Bare Enter submits Gemini; insert a newline without sending.
       await dbg(tabId, "Input.insertText", { text: "\n" }, cid);
@@ -490,7 +488,7 @@ const trustedType = async (tabId, { text, delays }, commandId) => {
         },
         cid
       );
-      await sleep(gaussian(40, 12, 25, 80));
+      await sleep(sampleGauss(40, 12, 25, 80));
       assertCdpNotAborted(cid);
       await dbg(
         tabId,
@@ -558,10 +556,40 @@ const attachComposerImage = async (tabId, { mime, data_base64, name }, commandId
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
         return bytes;
       };
+      // Chrome clipboard image writes accept image/png only. JPEG (and other
+      // types) hang or reject — transcode before ClipboardItem.
+      const toPngBlob = async (raw, mime) => {
+        const type = String(mime || "image/png").split(";")[0].trim().toLowerCase();
+        const src = new Blob([raw], { type: type || "application/octet-stream" });
+        if (type === "image/png") return src;
+        const createBitmap = globalThis.createImageBitmap;
+        if (!createBitmap) throw new Error("createImageBitmap unavailable");
+        const bitmap = await createBitmap(src);
+        try {
+          const canvas = doc.createElement("canvas");
+          canvas.width = bitmap.width || 1;
+          canvas.height = bitmap.height || 1;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) throw new Error("canvas 2d unavailable");
+          ctx.drawImage(bitmap, 0, 0);
+          return await new Promise((resolve, reject) => {
+            canvas.toBlob((b) => {
+              if (b) resolve(b);
+              else reject(new Error("png transcode failed"));
+            }, "image/png");
+          });
+        } finally {
+          try {
+            bitmap.close();
+          } catch {
+            /* ignore */
+          }
+        }
+      };
       try {
         const bytes = decode();
         if (!bytes.length) throw new Error("decoded image is empty");
-        const blob = new Blob([bytes], { type: imageMime });
+        const pngBlob = await toPngBlob(bytes, imageMime);
 
         const composer =
           doc?.activeElement?.isContentEditable
@@ -577,27 +605,45 @@ const attachComposerImage = async (tabId, { mime, data_base64, name }, commandId
 
         // Bound — hidden tabs can leave clipboard.write pending forever.
         let clipboardOk = false;
+        let timedOut = false;
+        let error = "";
         if (ClipboardItemCtor && globalThis.navigator?.clipboard?.write) {
           try {
-            clipboardOk = await Promise.race([
+            const raced = await Promise.race([
               globalThis.navigator.clipboard
-                .write([new ClipboardItemCtor({ [imageMime]: Promise.resolve(blob) })])
-                .then(() => true),
-              new Promise((resolve) => setTimeout(() => resolve(false), clipboardMs)),
+                .write([
+                  new ClipboardItemCtor({ "image/png": Promise.resolve(pngBlob) }),
+                ])
+                .then(() => "ok"),
+              new Promise((resolve) => setTimeout(() => resolve("timeout"), clipboardMs)),
             ]);
-          } catch {
+            if (raced === "timeout") timedOut = true;
+            else clipboardOk = raced === "ok";
+          } catch (err) {
             clipboardOk = false;
+            error = String(err?.message ?? err);
           }
+        } else {
+          error = "clipboard.write unavailable";
         }
 
         return {
           ok: true,
           clipboardOk,
-          bytes: bytes.length,
-          mime: imageMime,
+          timedOut,
+          error,
+          bytes: pngBlob.size || bytes.length,
+          mime: "image/png",
         };
       } catch (err) {
-        return { ok: false, error: String(err?.message ?? err) };
+        return {
+          ok: false,
+          clipboardOk: false,
+          timedOut: false,
+          error: String(err?.message ?? err),
+          bytes: 0,
+          mime: imageMime,
+        };
       }
     },
     args: [type, b64, ATTACH_CLIPBOARD_MS],
@@ -645,11 +691,12 @@ const trustedPaste = async (tabId, msg, commandId) => {
       { mime, data_base64, name },
       cid
     );
-    await sleep(gaussian(160, 45, 80, 300));
+    await sleep(sampleGauss(160, 45, 80, 300));
     assertCdpNotAborted(cid);
     if (!attach?.clipboardOk) {
-      throw Object.assign(new Error("image clipboard write failed"), {
-        cdpTimeout: false,
+      const detail = attach?.error ? `: ${attach.error}` : "";
+      throw Object.assign(new Error(`image clipboard write failed${detail}`), {
+        cdpTimeout: !!attach?.timedOut,
       });
     }
     let isMac = false;
@@ -712,7 +759,7 @@ const trustedKey = async (tabId, meta, commandId) => {
     },
     cid
   );
-  await sleep(gaussian(50, 15, 30, 90));
+  await sleep(sampleGauss(50, 15, 30, 90));
   assertCdpNotAborted(cid);
   await dbg(
     tabId,
@@ -744,11 +791,11 @@ const trustedWheel = async (tabId, { deltaY, x, y, steps }, commandId) => {
         x: x || 400,
         y: y || 400,
         deltaX: 0,
-        deltaY: step + gaussian(0, 2, -4, 4),
+        deltaY: step + sampleGauss(0, 2, -4, 4),
       },
       cid
     );
-    await sleep(gaussian(40, 12, 16, 80));
+    await sleep(sampleGauss(40, 12, 16, 80));
   }
   return true;
 };
@@ -808,7 +855,7 @@ const readingGapMs = (replyChars, promptChars = 0) => {
   // ~220 wpm reading + think pause; floor tens of seconds.
   const words = Math.max(1, Math.round((replyChars || 0) / 5));
   const readMs = (words / 220) * 60_000;
-  const think = gaussian(12_000, 4_000, 6_000, 25_000);
+  const think = sampleGauss(12_000, 4_000, 6_000, 25_000);
   const promptBonus = Math.min(20_000, (promptChars || 0) * 15);
   return Math.max(25_000, Math.min(180_000, readMs + think + promptBonus));
 };
@@ -819,7 +866,7 @@ const scheduleCaptchaBackoff = async (reason = "captcha") => {
   // 30m, 60m, 120m… capped at 24h
   const minutes = Math.min(24 * 60, 30 * Math.pow(2, Math.min(strikes - 1, 6)));
   const baseMs = minutes * 60_000;
-  const until = Date.now() + gaussian(baseMs, baseMs * 0.12, baseMs * 0.75, baseMs * 1.25);
+  const until = Date.now() + sampleGauss(baseMs, baseMs * 0.12, baseMs * 0.75, baseMs * 1.25);
   await setState({
     captchaBlockedUntil: until,
     captchaStrikes: strikes,
@@ -960,11 +1007,11 @@ const weeklySweep = async () => {
     try {
       const opened = await findOrCreateTab(chat.id, { forNew: false });
       const tab = opened.tab;
-      await sleep(gaussian(4000, 800, 2500, 6000));
+      await sleep(sampleGauss(4000, 800, 2500, 6000));
       try {
         await waitTabReady(tab.id);
         await chrome.tabs.sendMessage(tab.id, { type: MsgType.PUSH_NOW });
-        await sleep(gaussian(20_000, 4_000, 12_000, 35_000));
+        await sleep(sampleGauss(20_000, 4_000, 12_000, 35_000));
       } catch {
         /* tab may not be ready / logged out */
       }
@@ -972,7 +1019,7 @@ const weeklySweep = async () => {
     } catch {
       /* soft fail */
     }
-    await sleep(gaussian(15_000, 4_000, 8_000, 30_000));
+    await sleep(sampleGauss(15_000, 4_000, 8_000, 30_000));
   }
   await setState({ lastSweepAt: isoNow() });
 };
@@ -1003,7 +1050,7 @@ const registerOrHeartbeat = async () => {
   try {
     const res = await kbFetch("/ext/register", { method: "POST", body: JSON.stringify(body) });
     if (res.status === 429) {
-      const wait = gaussian(60_000, 12_000, 35_000, 95_000);
+      const wait = sampleGauss(60_000, 12_000, 35_000, 95_000);
       SW.backoffUntil = Date.now() + wait;
       logWarn("register rate-limited (429); backing off", Math.round(wait / 1000), "s");
       SW.lastRegisterOk = false;
@@ -1077,9 +1124,9 @@ const stealOsFocus = async (tab) => {
 };
 
 /**
- * Find or open a Gemini tab without stealing focus.
+ * Find or open a Gemini tab without stealing OS focus.
  * New tabs use active:false; reuse does not tabs.update({active:true}).
- * Content steals/activates only on stalls.
+ * Content quietly activates via FOCUS_TAB; OS steal only on stalls.
  */
 const findOrCreateTab = async (conversationId, { forNew, excludeTabIds } = {}) => {
   const excluded =
@@ -1188,7 +1235,7 @@ const waitTabReady = async (tabId, timeoutMs = 25000) => {
     } catch {
       /* not ready / no receiver */
     }
-    if (!injected && Date.now() - start > gaussian(1200, 250, 800, 1800)) {
+    if (!injected && Date.now() - start > sampleGauss(1200, 250, 800, 1800)) {
       try {
         await injectContentScripts(tabId);
         injected = true;
@@ -1201,7 +1248,7 @@ const waitTabReady = async (tabId, timeoutMs = 25000) => {
       }
     }
     // After extension reload, a hard refresh re-runs content_scripts matches.
-    if (!reloaded && Date.now() - start > gaussian(6000, 900, 4500, 8500)) {
+    if (!reloaded && Date.now() - start > sampleGauss(6000, 900, 4500, 8500)) {
       try {
         log("reloading tab to attach content scripts", tabId);
         await chrome.tabs.reload(tabId);
@@ -1358,6 +1405,7 @@ const runRemoteCommand = async (cmd) => {
     let idleDeadline = startedAt + timeoutMs;
     const hardDeadline = startedAt + hardMs;
     let lastResponseLen = -1;
+    let lastThinkingLen = -1;
     let settled = null;
     let settleErr = null;
     let aborted = false;
@@ -1412,10 +1460,14 @@ const runRemoteCommand = async (cmd) => {
           bumpIdle();
           break;
         case EventType.DELTA:
-          // Composing/generating/len change only — not empty poll ticks.
+          // Composing/generating/len growth only — not empty poll ticks or shrinks.
           if (p.generating || p.composing) bumpIdle();
-          if (typeof p.response_len === "number" && p.response_len !== lastResponseLen) {
+          if (typeof p.response_len === "number" && p.response_len > lastResponseLen) {
             lastResponseLen = p.response_len;
+            bumpIdle();
+          }
+          if (typeof p.thinking_len === "number" && p.thinking_len > lastThinkingLen) {
+            lastThinkingLen = p.thinking_len;
             bumpIdle();
           }
           break;
@@ -1447,12 +1499,39 @@ const runRemoteCommand = async (cmd) => {
           throw err;
         });
 
+      const salvageLooksReal = (res) => {
+        const turns = res?.result?.turns;
+        return (
+          !!res?.ok &&
+          Array.isArray(turns) &&
+          res.result?.complete !== false &&
+          turns.some(
+            (t) =>
+              (t.role === "gemini" || t.role === "model") && String(t.text || "").trim()
+          )
+        );
+      };
+      // After the hard/idle cap, give content a short window to snap + extract
+      // a turn the server already finished. Does not extend generation itself.
+      const waitSalvageAfterTimeout = async () => {
+        const graceUntil = Date.now() + 25_000;
+        while (!settled && !settleErr && Date.now() < graceUntil) {
+          await Promise.race([sendP.catch(() => null), sleepGauss(420, 90, 220, 750)]);
+        }
+        if (salvageLooksReal(settled)) {
+          aborted = false;
+          return true;
+        }
+        return false;
+      };
+
       while (!settled && !settleErr) {
         const now = Date.now();
         if (now >= hardDeadline || now >= idleDeadline) {
           const secs = Math.round((now - startedAt) / 1000);
           const hard = now >= hardDeadline;
           await signalContentCancel(hard ? "timeout_hard" : "timeout_idle");
+          if (await waitSalvageAfterTimeout()) break;
           throw Object.assign(
             new Error(
               `content command timed out after ${secs}s` +
@@ -1467,6 +1546,7 @@ const runRemoteCommand = async (cmd) => {
           const st = await fetchCommandStatus();
           if (st === CommandStatus.CANCELLED || st === CommandStatus.TIMEOUT) {
             await signalContentCancel(st);
+            if (st === CommandStatus.TIMEOUT && (await waitSalvageAfterTimeout())) break;
             throw Object.assign(new Error(`command ${st}`), {
               cancelled: st === CommandStatus.CANCELLED,
               timeout: st === CommandStatus.TIMEOUT,
@@ -1602,7 +1682,7 @@ const runRemoteCommand = async (cmd) => {
 
 const maybeBusyHeartbeat = async () => {
   if (!SW.isBusy()) return;
-  if (Date.now() - SW.lastBusyHeartbeatAt <= gaussian(15_000, 3_000, 10_000, 22_000)) {
+  if (Date.now() - SW.lastBusyHeartbeatAt <= sampleGauss(15_000, 3_000, 10_000, 22_000)) {
     return;
   }
   SW.lastBusyHeartbeatAt = Date.now();
@@ -1635,7 +1715,7 @@ const pollLoop = async () => {
       const browserId = await ensureBrowserId();
       let res;
       try {
-        const waitS = Math.max(8, Math.min(25, Math.round(gaussian(18, 4, 10, 24))));
+        const waitS = Math.max(8, Math.min(25, Math.round(sampleGauss(18, 4, 10, 24))));
         res = await kbFetch(
           `/ext/poll?browser_id=${encodeURIComponent(browserId)}&wait_s=${waitS}`
         );
@@ -1648,7 +1728,7 @@ const pollLoop = async () => {
         continue;
       }
       if (res.status === 429) {
-        const wait = gaussian(60_000, 12_000, 35_000, 95_000);
+        const wait = sampleGauss(60_000, 12_000, 35_000, 95_000);
         SW.backoffUntil = Date.now() + wait;
         logWarn("poll rate-limited (429); backing off", Math.round(wait / 1000), "s");
         continue;
@@ -1691,7 +1771,7 @@ const pollLoop = async () => {
     SW.pollRunning = false;
     logWarn("poll loop stopped; restarting");
     // restart later
-    setTimeout(() => pollLoop(), gaussian(2200, 500, 1200, 4000));
+    setTimeout(() => pollLoop(), sampleGauss(2200, 500, 1200, 4000));
   }
 };
 
@@ -1733,8 +1813,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       case MsgType.FOCUS_TAB: {
-        // Quiet (default): no tab activate, no window focus.
-        // stealOsFocus: true only on stalls / recovery.
+        // Quiet (default): activate tab only (no OS window focus).
+        // stealOsFocus: true — window + tab; stalls / recovery only.
         const tab = sender.tab;
         if (!tab?.id) {
           sendResponse({ ok: false, error: "no tab" });
@@ -1758,6 +1838,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
           sendResponse({ ok: true, stole: true });
         } else {
+          await ensureTabActive(tab);
           sendResponse({ ok: true, quiet: true });
         }
         return;

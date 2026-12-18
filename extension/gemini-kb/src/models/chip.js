@@ -31,7 +31,8 @@ const ELEMENT_TOKENS = new Set([
 export const modelCoreTokens = (label) => {
   const slug = slugify(label);
   if (!slug) return [];
-  let tokens = slug.split("-").filter((t) => t && !EFFORT_TOKENS.has(t));
+  // Drop effort words and bare version digits ("4" in "Deeper analysis 4 Neon").
+  let tokens = slug.split("-").filter((t) => t && !EFFORT_TOKENS.has(t) && !/^\d+$/.test(t));
   // "Auto Adapts to your needs" → short core "auto" (chip / --model auto).
   if (tokens[0] === "auto") return ["auto"];
   // "Neon New" marketing suffix — chip / --model neon must still match.

@@ -18,6 +18,7 @@ const cs = () => {
   const created = {
     generation: 0,
     remoteAborted: false,
+    remoteAbortController: null,
     remoteActive: false,
     remoteCommandId: null,
     extracting: false,
@@ -43,11 +44,46 @@ export const buildContentHash = () =>
   (typeof globalThis !== "undefined" && globalThis[BUILD_META_KEY]?.contentHash) || "";
 
 export const isRemoteAborted = () => !!cs().remoteAborted;
+
+/** AbortSignal for the active remote command (pollUntil / abortableSleep). */
+export const getRemoteAbortSignal = () => cs().remoteAbortController?.signal || null;
+
+/**
+ * Start a fresh AbortController for this REMOTE command.
+ * Aborts any prior controller so leftover polls stop.
+ */
+export const beginRemoteAbortScope = () => {
+  const b = cs();
+  if (b.remoteAbortController) {
+    try {
+      b.remoteAbortController.abort();
+    } catch {
+      /* ignore */
+    }
+  }
+  b.remoteAbortController = new AbortController();
+  b.remoteAborted = false;
+  return b.remoteAbortController.signal;
+};
+
+/** Drop the controller after the command finishes (does not set remoteAborted). */
+export const endRemoteAbortScope = () => {
+  cs().remoteAbortController = null;
+};
+
 export const setRemoteAborted = (v) => {
-  cs().remoteAborted = !!v;
+  const b = cs();
+  b.remoteAborted = !!v;
+  if (v && b.remoteAbortController) {
+    try {
+      b.remoteAbortController.abort();
+    } catch {
+      /* ignore */
+    }
+  }
 };
 export const throwIfRemoteAborted = () => {
-  if (!isRemoteAborted()) return;
+  if (!isRemoteAborted() && !getRemoteAbortSignal()?.aborted) return;
   throw Object.assign(new Error("command cancelled"), { cancelled: true });
 };
 

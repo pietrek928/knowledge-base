@@ -3,110 +3,137 @@
  */
 const freeze = (o) => Object.freeze(o);
 
-  /** Box–Muller sample, rounded ms, clamped to [min, max]. */
-  const gaussMs = (mean, sigma, min, max) => {
-    // Box-Muller: clamp away from 0 so Math.log(u) never -Inf / NaN.
-    const eps = Number.EPSILON;
-    const u = Math.max(eps, Math.random());
-    const v = Math.max(eps, Math.random());
-    const z = Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
-    const val = mean + z * sigma;
-    return Math.max(min, Math.min(max, Math.round(val)));
-  };
+/**
+ * Sample ~N(mean, sigma), round, clamp to [lo, hi].
+ * Also accepts a preset: sampleGauss({ mean, sigma, lo, hi }).
+ */
+const sampleGauss = (meanOrCfg, sigma, lo, hi) => {
+  if (meanOrCfg && typeof meanOrCfg === "object") {
+    const c = meanOrCfg;
+    return sampleGauss(c.mean, c.sigma, c.lo, c.hi);
+  }
+  const mean = meanOrCfg;
+  // Box-Muller: clamp away from 0 so Math.log(u) never -Inf / NaN.
+  const eps = Number.EPSILON;
+  const u = Math.max(eps, Math.random());
+  const v = Math.max(eps, Math.random());
+  const z = Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+  const val = mean + z * sigma;
+  return Math.max(lo, Math.min(hi, Math.round(val)));
+};
 
-  const CommandKind = freeze({
-    QUERY: "query",
-    SEARCH: "search",
-    LIST_MODELS: "list-models",
-    PAGE_HTML: "page-html",
-  });
+/** Frozen { mean, sigma, lo, hi } presets for sampleGauss(preset). */
+const gaussCfg = (mean, sigma, lo, hi) => freeze({ mean, sigma, lo, hi });
 
-  const Capability = freeze({
-    QUERY: "query",
-    SEARCH: "search",
-    LIST_MODELS: "list-models",
-    PAGE_HTML: "page-html",
-  });
+const Gauss = freeze({
+  betweenActions: gaussCfg(450, 120, 200, 800),
+  poll: gaussCfg(300, 80, 120, 600),
+  pickerSettle: gaussCfg(220, 50, 120, 400),
+  menuPoll: gaussCfg(200, 40, 100, 350),
+  effortSettle: gaussCfg(160, 40, 80, 280),
+});
 
-  const CAPABILITIES = freeze([
-    Capability.QUERY,
-    Capability.SEARCH,
-    Capability.LIST_MODELS,
-    Capability.PAGE_HTML,
-  ]);
+const TurnRole = freeze({
+  USER: "user",
+  GEMINI: "gemini",
+  MODEL: "model",
+});
 
-  const TrustedAction = freeze({
-    DETACH: "detach",
-    CLICK: "click",
-    MOVE: "move",
-    TYPE: "type",
-    PASTE: "paste",
-    KEY: "key",
-    WHEEL: "wheel",
-  });
+const CommandKind = freeze({
+  QUERY: "query",
+  SEARCH: "search",
+  LIST_MODELS: "list-models",
+  PAGE_HTML: "page-html",
+});
 
-  const EventType = freeze({
-    RUNNING: "running",
-    CLAIMED: "claimed",
-    TAB_OPENED: "tab_opened",
-    SUBMITTED: "submitted",
-    TURN: "turn",
-    DELTA: "delta",
-    MODEL_SELECTED: "model_selected",
-    MODEL_CHANGED: "model_changed",
-    DONE: "done",
-    ERROR: "error",
-    TIMEOUT: "timeout",
-    CANCELLED: "cancelled",
-  });
+const Capability = freeze({
+  QUERY: "query",
+  SEARCH: "search",
+  LIST_MODELS: "list-models",
+  PAGE_HTML: "page-html",
+});
 
-  const Effort = freeze({
-    LOW: "low",
-    MEDIUM: "medium",
-    HIGH: "high",
-    FAST: "fast",
-  });
+const CAPABILITIES = freeze([
+  Capability.QUERY,
+  Capability.SEARCH,
+  Capability.LIST_MODELS,
+  Capability.PAGE_HTML,
+]);
 
-  const EFFORT_VALUES = freeze([Effort.LOW, Effort.MEDIUM, Effort.HIGH, Effort.FAST]);
+const TrustedAction = freeze({
+  DETACH: "detach",
+  CLICK: "click",
+  MOVE: "move",
+  TYPE: "type",
+  PASTE: "paste",
+  KEY: "key",
+  WHEEL: "wheel",
+});
 
-  const SearchSource = freeze({
-    CACHE: "cache",
-    GEMINI_LIVE: "gemini-live",
-  });
+const EventType = freeze({
+  RUNNING: "running",
+  CLAIMED: "claimed",
+  TAB_OPENED: "tab_opened",
+  SUBMITTED: "submitted",
+  TURN: "turn",
+  DELTA: "delta",
+  MODEL_SELECTED: "model_selected",
+  MODEL_CHANGED: "model_changed",
+  DONE: "done",
+  ERROR: "error",
+  TIMEOUT: "timeout",
+  CANCELLED: "cancelled",
+});
 
-  const ExtractSource = freeze({
-    DOM: "dom",
-    RPC: "rpc",
-  });
+const Effort = freeze({
+  LOW: "low",
+  MEDIUM: "medium",
+  HIGH: "high",
+  FAST: "fast",
+});
 
-  const MsgType = freeze({
-    TRUSTED_INPUT: "kb_trusted_input",
-    FOCUS_TAB: "kb_focus_tab",
-    PING: "kb_ping",
-    REMOTE: "kb_remote",
-    REMOTE_EVENT: "kb_remote_event",
-    REMOTE_CANCEL: "kb_remote_cancel",
-    EXTRACT_RESULT: "gemini_extract_result",
-    PUSH_NOW: "gemini_push_now",
-    GET_STATE: "get_state",
-    SET_SETTINGS: "set_settings",
-    CLEAR_CAPTCHA_GATE: "clear_captcha_gate",
-    PUSH_ACTIVE_TAB: "push_active_tab",
-    RUN_SWEEP: "run_sweep",
-  });
+const EFFORT_VALUES = freeze([Effort.LOW, Effort.MEDIUM, Effort.HIGH, Effort.FAST]);
 
-  const CommandStatus = freeze({
-    PENDING: "pending",
-    CLAIMED: "claimed",
-    RUNNING: "running",
-    DONE: "done",
-    ERROR: "error",
-    TIMEOUT: "timeout",
-    CANCELLED: "cancelled",
-  });
+const SearchSource = freeze({
+  CACHE: "cache",
+  GEMINI_LIVE: "gemini-live",
+});
+
+const ExtractSource = freeze({
+  DOM: "dom",
+  RPC: "rpc",
+});
+
+const MsgType = freeze({
+  TRUSTED_INPUT: "kb_trusted_input",
+  FOCUS_TAB: "kb_focus_tab",
+  PING: "kb_ping",
+  REMOTE: "kb_remote",
+  REMOTE_EVENT: "kb_remote_event",
+  REMOTE_CANCEL: "kb_remote_cancel",
+  EXTRACT_RESULT: "gemini_extract_result",
+  PUSH_NOW: "gemini_push_now",
+  GET_STATE: "get_state",
+  SET_SETTINGS: "set_settings",
+  CLEAR_CAPTCHA_GATE: "clear_captcha_gate",
+  PUSH_ACTIVE_TAB: "push_active_tab",
+  RUN_SWEEP: "run_sweep",
+});
+
+const CommandStatus = freeze({
+  PENDING: "pending",
+  CLAIMED: "claimed",
+  RUNNING: "running",
+  DONE: "done",
+  ERROR: "error",
+  TIMEOUT: "timeout",
+  CANCELLED: "cancelled",
+});
 
 export {
-  gaussMs,
+  sampleGauss,
+  Gauss,
+  TurnRole,
   CommandKind,
   Capability,
   CAPABILITIES,

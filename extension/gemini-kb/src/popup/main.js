@@ -1,4 +1,4 @@
-import { MsgType, gaussMs } from "../shared/constants.js";
+import { MsgType, sampleGauss } from "../shared/constants.js";
 
 const kbUrlEl = document.getElementById("kbUrl");
 const autoSaveEl = document.getElementById("autoSave");
@@ -92,7 +92,7 @@ document.getElementById("pushNow").addEventListener("click", () => {
       return;
     }
     setStatus("Extract requested — check status after a few seconds");
-    setTimeout(refresh, gaussMs(3200, 700, 1800, 5500));
+    setTimeout(refresh, sampleGauss(3200, 700, 1800, 5500));
   });
 });
 
