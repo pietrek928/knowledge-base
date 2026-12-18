@@ -209,32 +209,8 @@ const tableToMarkdown = (table) => {
   return lines.join("\n");
 };
 
-const imgPixelArea = (img) => {
-  const w =
-    Number(img.naturalWidth) ||
-    Number(img.getAttribute("width")) ||
-    img.width ||
-    img.getBoundingClientRect?.().width ||
-    0;
-  const h =
-    Number(img.naturalHeight) ||
-    Number(img.getAttribute("height")) ||
-    img.height ||
-    img.getBoundingClientRect?.().height ||
-    0;
-  return Math.max(0, w) * Math.max(0, h);
-};
-
 /** Any non-empty img src / data-src (includes SVG). */
 const isImgSrc = (src) => !!(src && String(src).trim());
-
-/** Composer attach chips: skip SVG icons / empty src so paste-wait is not fooled. */
-const isComposerPreviewSrc = (src) =>
-  !!(
-    src &&
-    !/^data:image\/svg/i.test(src) &&
-    !/\.svg(\?|#|$)/i.test(src)
-  );
 
 /** All img nodes under (or equal to) node, document order. */
 const collectImgEls = (node) => {
@@ -804,76 +780,74 @@ const findComposer = () => {
 /** Composer shell that often hosts attachment chips outside the contenteditable. */
 const findComposerShell = (composer) => {
   if (!composer) return null;
+  // Prefer .input-area / with-file-preview (chips live there). Do not stop at
+  // text-input-field_textarea-inner / rich-textarea — those omit the chip strip.
   return (
     composer.closest(
-      'form, [class*="input-area" i], [class*="composer" i], [class*="prompt" i], rich-textarea, .text-input-field, .input-area'
-    ) || composer.parentElement
+      '.input-area, [class*="input-area-container" i], [class*="with-file-preview" i], form, [class*="composer" i], [class*="prompt" i]'
+    ) ||
+    composer.closest('.text-input-field, [class*="text-input-field" i], .input-area') ||
+    composer.closest("rich-textarea") ||
+    composer.parentElement
   );
 };
 
+const CHIP_SCOPE_SEL =
+  "gem-media-attachment, uploader-file-preview, uploader-file-preview-container, .file-preview-chip";
+
+/**
+ * Ancestors worth scanning for attachment chips (not full main/body).
+ * Walk up until an ancestor already contains chip nodes, else .input-area.
+ */
+const attachmentScanScopes = (composer) => {
+  if (!composer) return [];
+  const scopes = [];
+  let node = composer;
+  for (let i = 0; i < 14 && node && node !== document.documentElement; i++) {
+    scopes.push(node);
+    try {
+      if (node.querySelector?.(CHIP_SCOPE_SEL)) {
+        return scopes;
+      }
+    } catch {
+      /* ignore */
+    }
+    const cls = String(node.className || "");
+    if (/(?:^|\s)input-area(?:\s|$)/.test(cls) || /input-area-container/i.test(cls)) {
+      return scopes;
+    }
+    node = node.parentElement;
+  }
+  const shell = findComposerShell(composer);
+  if (shell && !scopes.includes(shell)) scopes.push(shell);
+  return scopes;
+};
+
 const countComposerAttachments = (composer) => {
-  const shell = findComposerShell(composer) || composer?.parentElement || document.body;
-  if (!shell) return 0;
-  // Also scan a wider footer/input region — chips often sit outside the contenteditable.
-  const scopes = [
-    shell,
-    composer?.closest?.("main, [role='main'], body") || document.body,
-  ].filter(Boolean);
-  const chipSels = [
-    "[data-test-id*='attachment' i]",
-    "[data-test-id*='file-preview' i]",
-    "[data-test-id*='uploaded' i]",
-    "[data-test-id*='image-preview' i]",
-    "[class*='attachment' i]",
-    "[class*='file-preview' i]",
-    "[class*='uploader-file' i]",
-    "[class*='pending-file' i]",
-    "[class*='image-preview' i]",
-    "uploaded-image",
-    "file-preview",
-    "attachment-chip",
-    "files-chip",
-    '[aria-label*="Remove attachment" i]',
-    '[aria-label*="Remove file" i]',
-    '[aria-label*="Remove image" i]',
-    '[aria-label*="Remove" i][aria-label*="png" i]',
-    '[aria-label*="Remove" i][aria-label*="image" i]',
-  ];
+  // One chip == one uploader-file-preview under .input-area / with-file-preview.
+  // Do not count nested gem-media-attachment / Remove / container wrappers.
+  const scopes = attachmentScanScopes(composer);
+  if (!scopes.length) return 0;
   const seen = new Set();
   let n = 0;
   for (const scope of scopes) {
-    for (const sel of chipSels) {
-      let nodes;
-      try {
-        nodes = scope.querySelectorAll(sel);
-      } catch {
-        continue;
-      }
-      for (const el of nodes) {
-        // Prefer chips near the composer (bottom half / same form).
-        if (scope !== shell) {
-          const r = el.getBoundingClientRect?.();
-          if (r && r.top < window.innerHeight * 0.35) continue;
-        }
-        if (seen.has(el)) continue;
-        seen.add(el);
-        n += 1;
-      }
+    let nodes;
+    try {
+      nodes = scope.querySelectorAll("uploader-file-preview");
+    } catch {
+      continue;
     }
-    // Thumbnail imgs: blob/data pasted previews — keep tiny smoke images (e.g. 8×8).
-    for (const img of scope.querySelectorAll("img")) {
-      if (seen.has(img)) continue;
-      const src = img.getAttribute("src") || img.getAttribute("data-src") || "";
-      if (!isComposerPreviewSrc(src)) continue;
-      if (!/^(blob:|data:image\/)/i.test(src) && !/^https?:/i.test(src)) continue;
-      // Skip obvious UI chrome icons (no blob/data and very small named icons).
-      const area = imgPixelArea(img);
-      if (!/^(blob:|data:image\/)/i.test(src) && area > 0 && area < 400) continue;
-      if (scope !== shell) {
-        const r = img.getBoundingClientRect?.();
-        if (r && r.top < window.innerHeight * 0.35) continue;
+    for (const el of nodes) {
+      if (!el || seen.has(el)) continue;
+      let nested = false;
+      for (const s of seen) {
+        if (s.contains?.(el) || el.contains?.(s)) {
+          nested = true;
+          break;
+        }
       }
-      seen.add(img);
+      if (nested) continue;
+      seen.add(el);
       n += 1;
     }
   }
@@ -895,13 +869,32 @@ const waitForComposerAttachment = async (composer, opts = {}) => {
     if (countComposerAttachments(composer) >= want) return true;
     await gSleep(450, 120, 200, 850);
   }
+  const have = countComposerAttachments(composer);
   throw Object.assign(
     new Error(
       `composer attachment chip missing after image paste ` +
-        `(have ${countComposerAttachments(composer)}, want >= ${want})`
+        `(have ${have}, want >= ${want}, baseline ${baseline})`
     ),
-    { attachmentMissing: true }
+    { attachmentMissing: true, have, want, baseline }
   );
+};
+
+/** One OS steal per image bag — visibility preflight and/or stall retry. */
+const stealComposerFocusOnce = async (composer, bag) => {
+  if (bag.stole) return;
+  bag.stole = true;
+  await H.focusTab({ stealOsFocus: true });
+  try {
+    composer?.focus?.();
+  } catch {
+    /* ignore */
+  }
+  await gSleep(400, 100, 200, 800);
+};
+
+const pasteImageAndWaitForChip = async (composer, img, attachOpts) => {
+  await H.humanPasteImage(composer, img);
+  await waitForComposerAttachment(composer, attachOpts);
 };
 
 const pasteImagesIntoComposer = async (composer, images, params) => {
@@ -911,26 +904,42 @@ const pasteImagesIntoComposer = async (composer, images, params) => {
   for (let i = 0; i < list.length; i++) {
     Page.throwIfRemoteAborted();
     const img = list[i];
-    try {
-      await H.humanPasteImage(composer, img);
-    } catch (err) {
-      if (err?.cancelled || err?.aborted) throw err;
-      const msg = String(err?.message ?? err);
-      if (params?.debug) {
-        throw Models.failWithDebug(msg, "image_paste_failed");
-      }
-      throw err;
+    const bag = { stole: false };
+    const attachOpts = { minCount: i + 1, baseline };
+    // Hidden tab: clipboard.write hangs — steal once before first paste.
+    if (document.visibilityState !== "visible") {
+      await stealComposerFocusOnce(composer, bag);
     }
     try {
-      await waitForComposerAttachment(composer, {
-        minCount: i + 1,
-        baseline,
-      });
+      await pasteImageAndWaitForChip(composer, img, attachOpts);
     } catch (err) {
-      if (params?.debug) {
-        throw Models.failWithDebug(String(err?.message ?? err), "attachment_missing");
+      if (err?.cancelled || err?.aborted) throw err;
+      const retryable =
+        !!err?.attachmentMissing || !!err?.imagePasteFailed || !!err?.cdpTimeout;
+      if (!retryable) {
+        if (params?.debug) {
+          throw Models.failWithDebug(
+            String(err?.message ?? err),
+            "image_paste_failed"
+          );
+        }
+        throw err;
       }
-      throw err;
+      // Stall recovery: steal (if not already) + one more paste/wait.
+      Page.throwIfRemoteAborted();
+      await stealComposerFocusOnce(composer, bag);
+      try {
+        await pasteImageAndWaitForChip(composer, img, attachOpts);
+      } catch (err2) {
+        if (err2?.cancelled || err2?.aborted) throw err2;
+        const reason = err2?.attachmentMissing
+          ? "attachment_missing"
+          : "image_paste_failed";
+        if (params?.debug) {
+          throw Models.failWithDebug(String(err2?.message ?? err2), reason);
+        }
+        throw err2;
+      }
     }
     await gSleep(550, 150, 250, 1100);
   }
@@ -940,23 +949,96 @@ const sendButtonEnabled = (el) => {
   if (!el) return false;
   if (el.disabled) return false;
   if (el.getAttribute("aria-disabled") === "true") return false;
+  if (el.classList?.contains?.("disabled")) return false;
   return true;
 };
 
-const findSendButton = () => {
+const isSendControlLabel = (t) => {
+  const s = String(t || "").toLowerCase().replace(/\s+/g, " ").trim();
+  if (!s) return false;
+  // Avoid "Send feedback" / unrelated chrome.
+  if (/feedback|share|download/.test(s)) return false;
+  return /^(send|submit)\b/.test(s) || /\bsend message\b/.test(s);
+};
+
+/**
+ * Find the composer Send control.
+ * @param {Element|null} composer
+ * @param {{ requireEnabled?: boolean }} [opts]
+ */
+const findSendButton = (composer = null, opts = {}) => {
+  const requireEnabled = opts.requireEnabled !== false;
+  const shell =
+    findComposerShell(composer) ||
+    composer?.closest?.("form, [class*='input-area' i], [class*='composer' i]") ||
+    document.body;
   const sels = [
     'button[aria-label*="Send" i]',
     'button[aria-label*="Submit" i]',
     'button[data-test-id*="send" i]',
+    '[role="button"][aria-label*="Send" i]',
+    '[role="button"][aria-label*="Submit" i]',
   ];
+  const candidates = [];
   for (const s of sels) {
-    const el = document.querySelector(s);
-    if (sendButtonEnabled(el)) return el;
+    try {
+      for (const el of shell.querySelectorAll(s)) candidates.push(el);
+    } catch {
+      /* ignore bad sel */
+    }
   }
-  // mat-icon send near composer
-  for (const b of document.querySelectorAll("button")) {
-    const t = (b.getAttribute("aria-label") || b.textContent || "").toLowerCase();
-    if (/send|submit/.test(t) && sendButtonEnabled(b)) return b;
+  for (const b of shell.querySelectorAll("button, [role='button']")) {
+    const t = b.getAttribute("aria-label") || b.textContent || "";
+    if (isSendControlLabel(t)) candidates.push(b);
+  }
+  for (const el of candidates) {
+    if (requireEnabled ? sendButtonEnabled(el) : !!el) return el;
+  }
+  // Fallback: document-wide enabled Send (legacy).
+  if (shell !== document.body) {
+    for (const s of sels) {
+      try {
+        const el = document.querySelector(s);
+        if (el && (!requireEnabled || sendButtonEnabled(el)) && isSendControlLabel(el.getAttribute("aria-label") || el.textContent || "Send")) {
+          return el;
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return null;
+};
+
+/** Poll until Send is enabled (uploads/chips can leave it aria-disabled). */
+const waitForSendEnabled = async (composer, params = {}) => {
+  const hasImages = Array.isArray(params.images) && params.images.length > 0;
+  const budget = hasImages
+    ? gaussMs(18_000, 3_000, 12_000, 25_000)
+    : gaussMs(8_000, 1_500, 5_000, 12_000);
+  const t0 = Date.now();
+  let stoleOnStall = false;
+  while (Date.now() - t0 < budget) {
+    Page.throwIfRemoteAborted();
+    const enabled = findSendButton(composer, { requireEnabled: true });
+    if (enabled) return enabled;
+    // Halfway with no enable → likely backgrounded; steal once then keep waiting.
+    if (!stoleOnStall && Date.now() - t0 > budget * 0.45) {
+      stoleOnStall = true;
+      await H.focusTab({ stealOsFocus: true });
+      try {
+        composer?.focus?.();
+      } catch {
+        /* ignore */
+      }
+    }
+    await gSleep(320, 80, 160, 560);
+  }
+  const disabled = findSendButton(composer, { requireEnabled: false });
+  if (disabled && !sendButtonEnabled(disabled)) {
+    throw Object.assign(new Error("send button stayed disabled"), {
+      sendDisabled: true,
+    });
   }
   return null;
 };
@@ -1849,13 +1931,28 @@ const ensureNewChat = async ({ debug = false } = {}) => {
     if (debug) throw Models.failWithDebug(msg, "new_chat_missing");
     throw new Error(msg);
   }
-  await H.focusTab({ stealOsFocus: true });
+  // Tab-active only first; OS steal if blank never arrives.
+  await H.focusTab({ stealOsFocus: false });
   await H.humanClick(ctrl);
   const deadline = Date.now() + gaussMs(9000, 1200, 6000, 14000);
+  const stallAt = Date.now() + gaussMs(4200, 700, 2800, 5500);
+  let stoleOnStall = false;
   while (Date.now() < deadline) {
     Page.throwIfRemoteAborted();
     if (await confirmBlank()) {
       return { ok: true, skipped: false, conversation_id: conversationIdFromUrl() };
+    }
+    if (!stoleOnStall && Date.now() >= stallAt) {
+      stoleOnStall = true;
+      await H.focusTab({ stealOsFocus: true });
+      const again = findNewChatControl();
+      if (again) {
+        try {
+          await H.humanClick(again);
+        } catch {
+          /* keep polling */
+        }
+      }
     }
     await gSleep(380, 80, 180, 700);
   }
@@ -1884,7 +1981,11 @@ const selectModelForQuery = async (params, emit) => {
   );
   await emit(EventType.MODEL_SELECTED, sel);
   modelActualLabel = sel.label || Models.readActiveModelLabel();
-  await emit(EventType.DELTA, { composing: true, response_len: 0 });
+  await emit(EventType.DELTA, {
+    composing: true,
+    response_len: 0,
+    compose_phase: "model",
+  });
   return { modelRequested, effortRequested, modelActualLabel };
 };
 
@@ -1895,7 +1996,8 @@ const composePromptInGemini = async (text, params, emit) => {
     if (params.debug) throw Models.failWithDebug("composer not found", "composer_not_found");
     throw new Error("composer not found");
   }
-  await H.focusTab({ stealOsFocus: true });
+  // Quiet path: activate tab only; steal OS focus only if type fails.
+  await H.focusTab({ stealOsFocus: false });
   try {
     await H.humanKey(composer, "Escape");
   } catch {
@@ -1909,7 +2011,11 @@ const composePromptInGemini = async (text, params, emit) => {
     /* ignore */
   }
   await H.betweenActions();
-  await emit(EventType.DELTA, { composing: true, response_len: 0 });
+  await emit(EventType.DELTA, {
+    composing: true,
+    response_len: 0,
+    compose_phase: "before_type",
+  });
   Page.throwIfRemoteAborted();
   try {
     composer.focus?.();
@@ -1920,20 +2026,57 @@ const composePromptInGemini = async (text, params, emit) => {
     await H.humanType(composer, text);
   } catch (err) {
     if (err?.cancelled || err?.aborted) throw err;
-    if (params.debug) {
-      throw Models.failWithDebug(
-        String(err?.message ?? err),
-        err?.composeFailed ? "compose_failed" : "compose_error"
-      );
+    // Stall recovery: steal OS focus once and retry type.
+    await H.focusTab({ stealOsFocus: true });
+    try {
+      composer.focus?.();
+    } catch {
+      /* ignore */
     }
-    throw err;
+    try {
+      await H.humanType(composer, text);
+    } catch (err2) {
+      if (err2?.cancelled || err2?.aborted) throw err2;
+      if (params.debug) {
+        throw Models.failWithDebug(
+          String(err2?.message ?? err2),
+          err2?.composeFailed ? "compose_failed" : "compose_error"
+        );
+      }
+      throw err2;
+    }
   }
   Page.throwIfRemoteAborted();
-  await emit(EventType.DELTA, { composing: true, response_len: 0 });
+  await emit(EventType.DELTA, {
+    composing: true,
+    response_len: 0,
+    compose_phase: "after_type",
+  });
   if (!H.composerHasPrompt(composer, text)) {
-    const msg = "composer does not contain full prompt; refusing to send";
-    if (params.debug) throw Models.failWithDebug(msg, "compose_failed");
-    throw new Error(msg);
+    // Quiet type looked ok but buffer incomplete — steal + retype once.
+    await H.focusTab({ stealOsFocus: true });
+    try {
+      composer.focus?.();
+    } catch {
+      /* ignore */
+    }
+    try {
+      await H.humanType(composer, text);
+    } catch (err) {
+      if (err?.cancelled || err?.aborted) throw err;
+      if (params.debug) {
+        throw Models.failWithDebug(
+          String(err?.message ?? err),
+          err?.composeFailed ? "compose_failed" : "compose_error"
+        );
+      }
+      throw err;
+    }
+    if (!H.composerHasPrompt(composer, text)) {
+      const msg = "composer does not contain full prompt; refusing to send";
+      if (params.debug) throw Models.failWithDebug(msg, "compose_failed");
+      throw new Error(msg);
+    }
   }
   // Paste images after text compose (humanType clears the composer) and before submit.
   if (Array.isArray(params.images) && params.images.length) {
@@ -1946,51 +2089,119 @@ const composePromptInGemini = async (text, params, emit) => {
   return composer;
 };
 
+// Do NOT treat composer-clear alone as success (newline / false clear).
+const submitStarted = (snap) => {
+  if (!snap.generating && isGenerating()) return true;
+  if (responseTextLen() > snap.responseLen) return true;
+  if (document.querySelectorAll("user-query").length > snap.userQueries) return true;
+  return false;
+};
+
+const pollSubmitStart = async (snap, deadlineMs) => {
+  const t0 = Date.now();
+  while (Date.now() - t0 < deadlineMs) {
+    Page.throwIfRemoteAborted();
+    if (submitStarted(snap)) return true;
+    await gSleep(280, 70, 140, 480);
+  }
+  return submitStarted(snap);
+};
+
+/** Fallback path = stall → optional steal so CDP click lands. */
+const trySendClick = async (composer, send, snap, { steal = true } = {}) => {
+  if (steal) await H.focusTab({ stealOsFocus: true });
+  const btn =
+    findSendButton(composer, { requireEnabled: true }) ||
+    send ||
+    findSendButton(composer, { requireEnabled: true });
+  if (!btn) return false;
+  await H.humanClick(btn, { forceCdp: true });
+  return pollSubmitStart(snap, gaussMs(3200, 500, 2200, 4200));
+};
+
 const submitPromptAndWaitForCid = async (composer, text, params, emit) => {
   Page.throwIfRemoteAborted();
-  const userQueryCount = () => document.querySelectorAll("user-query").length;
   const snapBefore = {
     responseLen: responseTextLen(),
-    userQueries: userQueryCount(),
+    userQueries: document.querySelectorAll("user-query").length,
     generating: isGenerating(),
   };
-  const submitStarted = () => {
-    if (!snapBefore.generating && isGenerating()) return true;
-    if (responseTextLen() > snapBefore.responseLen) return true;
-    if (userQueryCount() > snapBefore.userQueries) return true;
-    if (!H.composerHasPrompt(composer, text)) return true;
-    return false;
-  };
-  const pollSubmitStart = async (deadlineMs) => {
-    const t0 = Date.now();
-    while (Date.now() - t0 < deadlineMs) {
-      Page.throwIfRemoteAborted();
-      if (submitStarted()) return true;
-      await gSleep(280, 70, 140, 480);
-    }
-    return submitStarted();
-  };
 
-  await H.focusTab({ stealOsFocus: true });
+  let send;
+  try {
+    send = await waitForSendEnabled(composer, params);
+  } catch (err) {
+    if (err?.sendDisabled) {
+      const msg = String(err.message || "send button stayed disabled");
+      if (params.debug) throw Models.failWithDebug(msg, "send_disabled");
+      throw err;
+    }
+    throw err;
+  }
+
+  // Quiet first attempt: tab-active only (no OS steal).
+  await H.focusTab({ stealOsFocus: false });
   try {
     composer.focus();
   } catch {
     /* ignore */
   }
-  await H.humanKey(composer, "Enter", { requireCdp: true });
-  let started = await pollSubmitStart(gaussMs(2800, 400, 2000, 3500));
-  if (!started && H.composerHasPrompt(composer, text)) {
-    await H.focusTab({ stealOsFocus: true });
-    const send = findSendButton();
-    if (send) {
-      await H.humanClick(send, { forceCdp: true });
-      started = await pollSubmitStart(gaussMs(2800, 400, 2000, 3500));
+
+  let enterErr = null;
+  try {
+    await H.humanKey(composer, "Enter", { requireCdp: true });
+  } catch (err) {
+    enterErr = err;
+  }
+  let started = await pollSubmitStart(snapBefore, gaussMs(3200, 500, 2200, 4200));
+
+  if (!started) {
+    // Enter didn't start generation — steal + Send click.
+    try {
+      started = await trySendClick(composer, send, snapBefore, { steal: true });
+    } catch (err) {
+      if (!enterErr) enterErr = err;
     }
   }
+  // Still stuck / not visible — steal + Enter + click again.
   if (!started) {
-    const msg = "submit not accepted";
-    if (params.debug) throw Models.failWithDebug(msg, "submit_failed");
-    throw new Error(msg);
+    await H.focusTab({ stealOsFocus: true });
+    try {
+      composer.focus();
+    } catch {
+      /* ignore */
+    }
+    try {
+      await H.humanKey(composer, "Enter", { requireCdp: true });
+    } catch {
+      /* click next */
+    }
+    started = await pollSubmitStart(snapBefore, gaussMs(2800, 400, 2000, 3500));
+    if (!started) {
+      try {
+        started = await trySendClick(composer, send, snapBefore, { steal: false });
+      } catch {
+        /* fall through */
+      }
+    }
+  }
+
+  if (!started) {
+    const disabled = findSendButton(composer, { requireEnabled: false });
+    const msg = disabled && !sendButtonEnabled(disabled)
+      ? "send button stayed disabled"
+      : enterErr
+        ? `submit not accepted (${String(enterErr.message || enterErr)})`
+        : "submit not accepted";
+    if (params.debug) {
+      throw Models.failWithDebug(
+        msg,
+        disabled && !sendButtonEnabled(disabled) ? "send_disabled" : "submit_failed"
+      );
+    }
+    throw Object.assign(new Error(msg), {
+      sendDisabled: !!(disabled && !sendButtonEnabled(disabled)),
+    });
   }
 
   let id = conversationIdFromUrl();
@@ -2293,12 +2504,14 @@ const handleRemoteMessage = (msg, _sender, sendResponse) => {
     }
 
     case MsgType.REMOTE: {
+      // SW only dispatches REMOTE when it owns this tab slot. A stuck
+      // remoteActive (killed CLI / finally skipped after gen bump) must not
+      // reject forever — abort the stale holder and take over.
       if (Page.isRemoteActive()) {
-        sendResponse({
-          ok: false,
-          error: "remote command already active on this tab",
-        });
-        return true;
+        Page.setRemoteAborted(true);
+        Page.bumpGeneration();
+        Page.setRemoteActive(false);
+        Page.setRemoteCommandId(null);
       }
       const { commandId, kind, params } = msg;
       const genAtStart = Page.generation();
@@ -2307,6 +2520,7 @@ const handleRemoteMessage = (msg, _sender, sendResponse) => {
       Page.setRemoteActive(true);
       (async () => {
         const stillMine = () => Page.generation() === genAtStart;
+        const ownsSlot = () => Page.getRemoteCommandId() === commandId;
         const emit = async (type, payload) => {
           if (!stillMine() || Page.isRemoteAborted()) return;
           chrome.runtime.sendMessage({
@@ -2347,10 +2561,11 @@ const handleRemoteMessage = (msg, _sender, sendResponse) => {
             debug_menu: err?.debug_menu,
           });
         } finally {
-          if (stillMine()) {
+          // Clear our slot even if generation bumped mid-flight (avoid sticky lock).
+          if (stillMine() || ownsSlot()) {
             Page.setRemoteActive(false);
             Page.clearRemoteCommandIdIf(commandId);
-            Page.setRemoteAborted(false);
+            if (stillMine()) Page.setRemoteAborted(false);
           }
         }
       })();

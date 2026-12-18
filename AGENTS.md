@@ -17,8 +17,18 @@ Short answers, one-line fixes, and user Q&A stay in the main agent.
 `npm run build` in `extension/gemini-kb` only updates `dist/`. Chromium keeps the previous SW/content scripts until the **unpacked extension is reloaded**.
 
 1. After any extension code change you will live-test: `npm run build`, then **ask the user to reload** unpacked `extension/gemini-kb/dist` (chrome://extensions → Reload). Do not assume disk hash auto-reload or `chrome.runtime.reload()` already applied.
-2. Confirm the new build is live before diagnosing failures: generation deltas should match current code (e.g. `hard_left_ms` ≈ `--timeout`×1000, not 3×; new fields like `tail_gap` / `scroll_fires` present when expected). Stale signs: old `hard_left`, missing new delta keys, empty `browsers[]` until reload.
-3. Popup KB URL must stay `http://127.0.0.1:9099`. Empty `browsers[]` with a healthy serve usually means reload the extension (or fix the popup URL) — not a second `kb serve`.
+2. **Hard stop before smokes:** do not enqueue `query` / `list-models` / `page-html` until the user confirms reload (new `contentHash` live). `browsers` alone is not proof the SW is fresh.
+3. **Mid-session fixes count too:** if you change extension code *after* a reload (bugfix while diagnosing, sticky-lock patch, etc.), **build again → ask reload → wait for confirm** before any further `kb-cli` enqueue. Never “quick retest” against the previous live SW. Abort any in-flight smoke first (SIGINT/SIGTERM).
+4. Confirm the new build is live before diagnosing failures: generation deltas should match current code (e.g. `hard_left_ms` ≈ `--timeout`×1000, not 3×; new fields like `tail_gap` / `scroll_fires` present when expected). Stale signs: old `hard_left`, missing new delta keys, empty `browsers[]` until reload.
+5. Popup KB URL must stay `http://127.0.0.1:9099`. Empty `browsers[]` with a healthy serve usually means reload the extension (or fix the popup URL) — not a second `kb serve`.
+
+## Problem reports (`~/.kb-gemini/reports/`)
+
+Full workflow lives in the gemini-kb skill. Short rules for this repo:
+
+1. **Inbox:** one incident = one dir `~/.kb-gemini/reports/<UTC-stamp>-<slug>/` with `report.md` plus copied artifacts (`final.json`, `debug.html`, …). Never cite `/tmp` as the only evidence.
+2. **Scratch:** `--debug` HTML may land in `~/.kb-gemini/reports/_debug/` — copy into the incident dir when filing.
+3. **Archive:** after fully processing a report (fixed / WONTFIX / duplicate), `mkdir -p ~/.kb-gemini/reports/old && mv <report-path> ~/.kb-gemini/reports/old/`. Do not delete. Prefer non-`old/` when researching.
 
 ## Gemini extension smoke tests
 
@@ -41,9 +51,9 @@ uv run kb-cli query "Reply with exactly one word: pong. nonce:$RANDOM" \
 
 **Model skip** (chip already matches): run the same `--model` twice. Assert `model_selected.payload.skipped === true` on the second (or first, if the chip was already that model). Do **not** use composing deltas as a skip proxy — keepalive still emits `composing: true` after select/skip. Skip gate is `pickerIsOpen()`, not `menuRoots().length` (closed `aria-controls` panels stay in the DOM).
 
-**Scroll deltas**: expect `tail_gap` / `scroll_top` / `hard_left_ms` on generation deltas. `scroll_fires` may stay `0` when Gemini auto-follows the tip above the composer while length grows. Flat thinking (no answer length growth) for ~60s triggers a **nudge**: short human scrolls + wander (no OS focus steal mid-gen); deltas may include `nudge: true` / `nudge_reason` / `activity_ms`. Compose/submit still steal OS focus; mid-generation does not. Nudge does **not** reset answer `idle_ms` — hard `--timeout` still wins.
+**Scroll deltas**: expect `tail_gap` / `scroll_top` / `hard_left_ms` on generation deltas. `scroll_fires` may stay `0` when Gemini auto-follows the tip above the composer while length grows. Flat thinking (no answer length growth) for ~60s triggers a **nudge**: short human scrolls + wander (no OS focus steal mid-gen); deltas may include `nudge: true` / `nudge_reason` / `activity_ms`. **OS / tab focus:** `findOrCreateTab` opens with `active: false` and never `tabs.update({active})` on reuse. Quiet `FOCUS_TAB` is a no-op; `stealOsFocus` only on stalls/recovery (Enter fail → Send click, attach chip retry, send-disabled wait, new-chat blank timeout, etc.). Mid-generation never steals. Nudge does **not** reset answer `idle_ms` — hard `--timeout` still wins.
 
-**Fresh vs continue**: `query` without `--conversation-id` forces a New chat (do not reuse densify/mine tabs). Pass `--conversation-id` to continue a thread. `list-models` accepts `--final-json` for script parity (output is already one JSON object).
+**Fresh vs continue**: Related real Gemini work must **reuse** `--conversation-id` from the prior related query (or recover via `conversations` / search) — do not New-chat when that thread already has context. `query` without `--conversation-id` forces New chat: OK for smokes (new nonce), unrelated topics, or explicit fresh-thread asks; never for densify/mine tab reuse. `list-models` while continuing should pass the same id; `--final-json` is accepted for script parity (output is already one JSON object).
 
 **Never** `kb-cli … | python <<'PY'` — the heredoc steals stdin from the pipe. Write CLI JSON to a file, then `python` that path (or use `python -c` with an explicit file read).
 

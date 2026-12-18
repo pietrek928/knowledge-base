@@ -221,32 +221,151 @@ const sleepGauss = (mean, sigma, min, max) => sleep(gaussian(mean, sigma, min, m
 
 /** @type {Set<number>} */
 const debuggerSessions = new Set();
+/**
+ * Per-tab detach chain tip. New detaches append so waiters always see the
+ * latest native detach; attach must not claim while any tip is outstanding.
+ * @type {Map<number, Promise<void>>}
+ */
+const debuggerDetachInflight = new Map();
 
-const debuggerAttach = async (tabId) => {
-  if (debuggerSessions.has(tabId)) return true;
-  try {
-    await chrome.debugger.attach({ tabId }, "1.3");
-    debuggerSessions.add(tabId);
-    return true;
-  } catch (err) {
-    const msg = String(err?.message ?? err);
-    if (/already attached/i.test(msg)) {
-      debuggerSessions.add(tabId);
-      return true;
+const DEBUGGER_ATTACH_MS = 4000;
+/** Soft wait for callers (dbg timeout path) — may return before native settle. */
+const DEBUGGER_DETACH_MS = 1500;
+/** Hard fence before attach/claim — never treat timer win as settled. */
+const DEBUGGER_DETACH_SETTLE_MS = 6000;
+
+const detachTimeoutError = () =>
+  Object.assign(new Error("debugger detach timed out"), { cdpTimeout: true });
+
+/**
+ * Wait until no detach is in flight for tabId. Re-reads the chain tip each
+ * loop so a second detach cannot hide behind a resolved snapshot.
+ * Throws cdpTimeout if native detach does not settle in time — never claims.
+ */
+const awaitDetachSettled = async (tabId) => {
+  const deadline = Date.now() + DEBUGGER_DETACH_SETTLE_MS;
+  while (debuggerDetachInflight.has(tabId)) {
+    const tip = debuggerDetachInflight.get(tabId);
+    const left = deadline - Date.now();
+    if (left <= 0) throw detachTimeoutError();
+    let timer = null;
+    try {
+      await Promise.race([
+        tip,
+        new Promise((r) => {
+          timer = setTimeout(r, left);
+        }),
+      ]);
+    } finally {
+      if (timer != null) clearTimeout(timer);
     }
-    logWarn("debugger attach failed", msg);
-    return false;
+    // Timer won while the same tip is still mapped → not settled.
+    if (debuggerDetachInflight.get(tabId) === tip) throw detachTimeoutError();
   }
 };
 
 const debuggerDetach = async (tabId) => {
-  if (!debuggerSessions.has(tabId)) return;
-  try {
-    await chrome.debugger.detach({ tabId });
-  } catch {
-    /* ignore */
-  }
+  if (tabId == null) return;
+  // Drop immediately so dbg timeout callers are not pinned on a stuck detach.
   debuggerSessions.delete(tabId);
+  // Chain: a second detach must not overwrite an in-flight native detach.
+  const prev = debuggerDetachInflight.get(tabId) || Promise.resolve();
+  const raw = prev.catch(() => {}).then(() =>
+    chrome.debugger.detach({ tabId }).then(
+      () => {},
+      () => {}
+    )
+  );
+  debuggerDetachInflight.set(tabId, raw);
+  raw.finally(() => {
+    if (debuggerDetachInflight.get(tabId) === raw) {
+      debuggerDetachInflight.delete(tabId);
+    }
+  });
+  // Soft wait for the caller; attach uses awaitDetachSettled (hard fence).
+  let timer = null;
+  try {
+    await Promise.race([
+      raw,
+      new Promise((r) => {
+        timer = setTimeout(r, DEBUGGER_DETACH_MS);
+      }),
+    ]);
+  } finally {
+    if (timer != null) clearTimeout(timer);
+  }
+};
+
+const claimDebuggerSession = (tabId) => {
+  // Never claim while a detach is still outstanding.
+  if (debuggerDetachInflight.has(tabId)) {
+    throw detachTimeoutError();
+  }
+  debuggerSessions.add(tabId);
+};
+
+const debuggerAttach = async (tabId) => {
+  if (tabId == null) return false;
+  // Stale set after a late detach — clear before reclaiming.
+  if (debuggerSessions.has(tabId) && debuggerDetachInflight.has(tabId)) {
+    debuggerSessions.delete(tabId);
+  }
+  if (debuggerSessions.has(tabId) && !debuggerDetachInflight.has(tabId)) {
+    return true;
+  }
+  // Hard fence: must fully settle the detach chain (throws on timeout).
+  await awaitDetachSettled(tabId);
+  if (debuggerSessions.has(tabId)) return true;
+
+  let timer = null;
+  try {
+    await Promise.race([
+      chrome.debugger.attach({ tabId }, "1.3"),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            Object.assign(new Error("debugger attach timed out"), {
+              cdpTimeout: true,
+            })
+          );
+        }, DEBUGGER_ATTACH_MS);
+      }),
+    ]);
+    // Detach may have started while attach was in flight — settle then re-attach.
+    if (debuggerDetachInflight.has(tabId)) {
+      await awaitDetachSettled(tabId);
+      await chrome.debugger.attach({ tabId }, "1.3");
+    }
+    claimDebuggerSession(tabId);
+    return true;
+  } catch (err) {
+    const msg = String(err?.message ?? err);
+    if (/already attached/i.test(msg)) {
+      if (debuggerDetachInflight.has(tabId)) {
+        await awaitDetachSettled(tabId);
+        try {
+          await chrome.debugger.attach({ tabId }, "1.3");
+        } catch (err2) {
+          const m2 = String(err2?.message ?? err2);
+          if (!/already attached/i.test(m2)) {
+            logWarn("debugger re-attach after detach failed", m2);
+            return false;
+          }
+        }
+      }
+      claimDebuggerSession(tabId);
+      return true;
+    }
+    if (err?.cdpTimeout) {
+      logWarn("debugger attach/detach timeout", msg);
+      void debuggerDetach(tabId);
+      throw err;
+    }
+    logWarn("debugger attach failed", msg);
+    return false;
+  } finally {
+    if (timer != null) clearTimeout(timer);
+  }
 };
 
 const cdpCommandId = (tabId, commandId) =>
@@ -272,6 +391,11 @@ const dbg = async (tabId, method, params, commandId) => {
     ]);
   } catch (err) {
     const aborted = !!(err?.aborted || SW.isCdpAborted(cid));
+    const msg = String(err?.message ?? err);
+    // Stale set after a late detach — drop so the next attach reclaims.
+    if (/not attached|detached|Debugger is not attached/i.test(msg)) {
+      debuggerSessions.delete(tabId);
+    }
     if (err?.cdpTimeout || aborted) {
       try {
         await debuggerDetach(tabId);
@@ -402,21 +526,32 @@ const normalizeImageB64 = (data_base64, mimeHint) => {
   return { type, b64 };
 };
 
+/** Hidden-tab clipboard.write can hang forever — bound it inside the inject. */
+const ATTACH_CLIPBOARD_MS = 4000;
+/** Whole attach inject must not burn the CLI hard timeout. */
+const ATTACH_SCRIPT_MS = 6000;
+
 /**
- * Attach an image to Gemini's composer without opening the file picker.
- * Prefer DataTransfer drop (Angular often listens for drop); then clipboard + paste/Ctrl+V.
+ * Seed the page clipboard with an image (no deprecated execCommand).
+ * trustedPaste always follows with CDP Ctrl/Cmd+V.
  */
-const attachComposerImage = async (tabId, { mime, data_base64, name }) => {
+const attachComposerImage = async (tabId, { mime, data_base64, name }, commandId) => {
+  const cid = cdpCommandId(tabId, commandId);
+  assertCdpNotAborted(cid);
   const { type, b64 } = normalizeImageB64(data_base64, mime);
   if (!b64) throw new Error("image paste missing data_base64");
   if (!chrome.scripting?.executeScript) {
     throw new Error("chrome.scripting.executeScript unavailable for image attach");
   }
-  const fileName = String(name || `paste.${type.split("/")[1] || "png"}`).slice(0, 80);
-  const [{ result } = {}] = await chrome.scripting.executeScript({
+  void name;
+  let scriptTimer = null;
+  const scriptP = chrome.scripting.executeScript({
     target: { tabId },
     world: "ISOLATED",
-    func: async (imageMime, imageB64, imageName) => {
+    // Runs in the page — use globalThis.* so the SW eslint env stays clean.
+    func: async (imageMime, imageB64, clipboardMs) => {
+      const doc = globalThis.document;
+      const ClipboardItemCtor = globalThis.ClipboardItem;
       const decode = () => {
         const bin = atob(imageB64);
         const bytes = new Uint8Array(bin.length);
@@ -427,80 +562,36 @@ const attachComposerImage = async (tabId, { mime, data_base64, name }) => {
         const bytes = decode();
         if (!bytes.length) throw new Error("decoded image is empty");
         const blob = new Blob([bytes], { type: imageMime });
-        const file = new File([blob], imageName, { type: imageMime });
 
         const composer =
-          document.activeElement?.isContentEditable
-            ? document.activeElement
-            : document.querySelector(
+          doc?.activeElement?.isContentEditable
+            ? doc.activeElement
+            : doc?.querySelector?.(
                 'div[contenteditable="true"][aria-label*="prompt" i], rich-textarea div[contenteditable="true"], div[contenteditable="true"], textarea'
               );
-        const shell =
-          composer?.closest?.(
-            'form, [class*="input-area" i], [class*="composer" i], [class*="prompt" i], rich-textarea, .text-input-field, .input-area'
-          ) ||
-          composer?.parentElement ||
-          composer;
-
-        const fireDrop = (target) => {
-          if (!target) return false;
-          const dt = new DataTransfer();
-          dt.items.add(file);
-          const opts = { bubbles: true, cancelable: true, dataTransfer: dt };
-          for (const typeName of ["dragenter", "dragover", "drop"]) {
-            target.dispatchEvent(new DragEvent(typeName, opts));
-          }
-          return true;
-        };
-
         try {
           composer?.focus?.();
         } catch {
           /* ignore */
         }
 
-        let dropped = fireDrop(composer) || fireDrop(shell);
-        // Hidden file input fallback (still no file-picker UI click).
-        if (!dropped) {
-          const input =
-            shell?.querySelector?.('input[type="file"][accept*="image" i]') ||
-            document.querySelector('input[type="file"][accept*="image" i]') ||
-            shell?.querySelector?.('input[type="file"]') ||
-            null;
-          if (input) {
-            const dt = new DataTransfer();
-            dt.items.add(file);
-            input.files = dt.files;
-            input.dispatchEvent(new Event("input", { bubbles: true }));
-            input.dispatchEvent(new Event("change", { bubbles: true }));
-            dropped = true;
-          }
-        }
-
-        // Also seed system clipboard for Ctrl+V / execCommand paste.
+        // Bound — hidden tabs can leave clipboard.write pending forever.
         let clipboardOk = false;
-        try {
-          await navigator.clipboard.write([
-            new ClipboardItem({ [imageMime]: Promise.resolve(blob) }),
-          ]);
-          clipboardOk = true;
-        } catch (err) {
-          clipboardOk = false;
-        }
-
-        let pasted = false;
-        if (clipboardOk) {
+        if (ClipboardItemCtor && globalThis.navigator?.clipboard?.write) {
           try {
-            pasted = !!document.execCommand("paste");
+            clipboardOk = await Promise.race([
+              globalThis.navigator.clipboard
+                .write([new ClipboardItemCtor({ [imageMime]: Promise.resolve(blob) })])
+                .then(() => true),
+              new Promise((resolve) => setTimeout(() => resolve(false), clipboardMs)),
+            ]);
           } catch {
-            pasted = false;
+            clipboardOk = false;
           }
         }
 
         return {
-          ok: dropped || pasted || clipboardOk,
-          dropped,
-          pasted,
+          ok: true,
           clipboardOk,
           bytes: bytes.length,
           mime: imageMime,
@@ -509,15 +600,38 @@ const attachComposerImage = async (tabId, { mime, data_base64, name }) => {
         return { ok: false, error: String(err?.message ?? err) };
       }
     },
-    args: [type, b64, fileName],
+    args: [type, b64, ATTACH_CLIPBOARD_MS],
   });
+  let raced;
+  try {
+    raced = await Promise.race([
+      scriptP.then((rows) => ({ kind: "ok", rows })),
+      new Promise((resolve) => {
+        scriptTimer = setTimeout(
+          () => resolve({ kind: "timeout" }),
+          ATTACH_SCRIPT_MS
+        );
+      }),
+    ]);
+  } finally {
+    if (scriptTimer != null) clearTimeout(scriptTimer);
+  }
+  assertCdpNotAborted(cid);
+  if (raced?.kind === "timeout") {
+    throw Object.assign(new Error("image attach script timed out"), {
+      cdpTimeout: true,
+    });
+  }
+  const [{ result } = {}] = raced?.rows || [];
   if (!result?.ok) {
-    throw new Error(result?.error || "image attach failed");
+    throw Object.assign(new Error(result?.error || "image attach failed"), {
+      cdpTimeout: !!result?.cdpTimeout,
+    });
   }
   return result;
 };
 
-/** Bulk insert (paste-like) via CDP — text uses insertText; images use drop/clipboard attach. */
+/** Bulk insert (paste-like) via CDP — text uses insertText; images use clipboard + Ctrl+V. */
 const trustedPaste = async (tabId, msg, commandId) => {
   const cid = cdpCommandId(tabId, commandId);
   assertCdpNotAborted(cid);
@@ -526,11 +640,18 @@ const trustedPaste = async (tabId, msg, commandId) => {
     const mime = image.mime || image.contentType || "image/png";
     const data_base64 = image.data_base64 || image.dataBase64;
     const name = image.name || "";
-    const attach = await attachComposerImage(tabId, { mime, data_base64, name });
+    const attach = await attachComposerImage(
+      tabId,
+      { mime, data_base64, name },
+      cid
+    );
     await sleep(gaussian(160, 45, 80, 300));
     assertCdpNotAborted(cid);
-    // If drop/execCommand already pasted, skip Ctrl+V; otherwise try trusted Ctrl+V.
-    if (attach?.dropped || attach?.pasted) return true;
+    if (!attach?.clipboardOk) {
+      throw Object.assign(new Error("image clipboard write failed"), {
+        cdpTimeout: false,
+      });
+    }
     let isMac = false;
     try {
       const info = await chrome.runtime.getPlatformInfo();
@@ -569,15 +690,18 @@ const trustedKey = async (tabId, meta, commandId) => {
     (key === "Enter" ? 13 : key === "Escape" ? 27 : key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
   const modifiers = cdpModifiers(meta);
   const hasMod = modifiers !== 0;
+  const isEnter = key === "Enter";
+  // Enter: never send "\r" text (Gemini may treat it as newline, not submit).
+  // Avoid inserting a literal "v" when Ctrl/Meta is held for paste.
+  const textPayload = hasMod || isEnter ? "" : meta.text || undefined;
   const payloadBase = {
     key,
     code,
     windowsVirtualKeyCode: keyCode,
     nativeVirtualKeyCode: keyCode,
     modifiers,
-    // Avoid inserting a literal "v" when Ctrl/Meta is held for paste.
-    text: hasMod ? "" : meta.text || (key === "Enter" ? "\r" : undefined),
-    unmodifiedText: hasMod ? "" : meta.text || (key === "Enter" ? "\r" : undefined),
+    text: textPayload,
+    unmodifiedText: textPayload,
   };
   await dbg(
     tabId,
@@ -922,7 +1046,10 @@ const postEvent = async (commandId, type, payload) => {
   }
 };
 
-/** Activate tab inside its window only — does not steal OS/window focus. */
+/**
+ * Activate tab inside its window only — does not focus the OS window.
+ * Stall/recovery path only; quiet open/reuse must not call this.
+ */
 const ensureTabActive = async (tab) => {
   if (!tab?.id) return tab;
   try {
@@ -934,7 +1061,7 @@ const ensureTabActive = async (tab) => {
   }
 };
 
-/** Window focused + tab active (compose/submit); prefer ensureTabActive otherwise. */
+/** Window focused + tab active — stall/recovery only. */
 const stealOsFocus = async (tab) => {
   if (!tab?.id) return tab;
   try {
@@ -949,6 +1076,11 @@ const stealOsFocus = async (tab) => {
   }
 };
 
+/**
+ * Find or open a Gemini tab without stealing focus.
+ * New tabs use active:false; reuse does not tabs.update({active:true}).
+ * Content steals/activates only on stalls.
+ */
 const findOrCreateTab = async (conversationId, { forNew, excludeTabIds } = {}) => {
   const excluded =
     excludeTabIds instanceof Set ? excludeTabIds : new Set(excludeTabIds || []);
@@ -958,35 +1090,35 @@ const findOrCreateTab = async (conversationId, { forNew, excludeTabIds } = {}) =
     for (const t of tabs) {
       if (t.id != null && excluded.has(t.id)) continue;
       if (String(t.url || "").toLowerCase().includes(`/app/${want}`)) {
-        return { tab: await ensureTabActive(t), created: false };
+        return { tab: t, created: false };
       }
     }
-    // Matching tab busy / missing — open conversation in a new tab (do not steal in-flight).
+    // Matching tab busy / missing — open in background (do not steal focus).
     const tab = await chrome.tabs.create({
       url: `https://gemini.google.com/app/${want}`,
-      active: true,
+      active: false,
     });
-    return { tab: await ensureTabActive(tab), created: true };
+    return { tab, created: true };
   }
   if (forNew) {
     const tab = await chrome.tabs.create({
       url: "https://gemini.google.com/app",
-      active: true,
+      active: false,
     });
-    return { tab: await ensureTabActive(tab), created: true };
+    return { tab, created: true };
   }
-  // reuse any free gemini app tab
+  // reuse any free gemini app tab (leave selection alone)
   for (const t of tabs) {
     if (t.id != null && excluded.has(t.id)) continue;
     if (/gemini\.google\.com\/app/i.test(t.url || "")) {
-      return { tab: await ensureTabActive(t), created: false };
+      return { tab: t, created: false };
     }
   }
   const tab = await chrome.tabs.create({
     url: "https://gemini.google.com/app",
-    active: true,
+    active: false,
   });
-  return { tab: await ensureTabActive(tab), created: true };
+  return { tab, created: true };
 };
 
 const injectContentScripts = async (tabId) => {
@@ -1006,8 +1138,6 @@ const wantContentHash = () => {
     return SW.contentHash || "";
   }
 };
-
-const maybeReloadForContentHash = () => SW.maybeReloadForHash();
 
 const refreshContentHashCache = async () => {
   try {
@@ -1603,18 +1733,33 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       case MsgType.FOCUS_TAB: {
-        // stealOsFocus (default false): window+tab. Otherwise tab-active only.
+        // Quiet (default): no tab activate, no window focus.
+        // stealOsFocus: true only on stalls / recovery.
         const tab = sender.tab;
         if (!tab?.id) {
           sendResponse({ ok: false, error: "no tab" });
           return;
         }
         if (msg.stealOsFocus) {
-          await stealOsFocus(tab);
+          // Peer in-flight + window already focused → activate tab only (no thrash).
+          if (SW.inFlight.size > 1 && tab.windowId != null) {
+            try {
+              const win = await chrome.windows.get(tab.windowId);
+              if (win?.focused) {
+                await ensureTabActive(tab);
+              } else {
+                await stealOsFocus(tab);
+              }
+            } catch {
+              await stealOsFocus(tab);
+            }
+          } else {
+            await stealOsFocus(tab);
+          }
+          sendResponse({ ok: true, stole: true });
         } else {
-          await ensureTabActive(tab);
+          sendResponse({ ok: true, quiet: true });
         }
-        sendResponse({ ok: true });
         return;
       }
 

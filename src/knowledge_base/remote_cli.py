@@ -184,18 +184,19 @@ def _enqueue(client: httpx.Client, kind: CommandKind | str, params: dict[str, An
 
 
 def _spill_debug_html_in_dict(d: dict[str, Any], command_id: str) -> dict[str, Any]:
-    """Write large debug_html to /tmp; keep metadata in JSON."""
+    """Write large debug_html under ~/.kb-gemini/reports/_debug/; keep metadata in JSON."""
     if not isinstance(d, dict):
         return d
     html = d.get("debug_html")
     if not isinstance(html, str) or not html:
         return d
-    path = f"/tmp/kb-debug-{command_id}.html"
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(html)
+    debug_dir = Path.home() / ".kb-gemini" / "reports" / "_debug"
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    path = debug_dir / f"kb-debug-{command_id}.html"
+    path.write_text(html, encoding="utf-8")
     out = dict(d)
     del out["debug_html"]
-    out["debug_html_path"] = path
+    out["debug_html_path"] = str(path)
     out["debug_html_chars"] = len(html)
     return out
 
@@ -211,7 +212,7 @@ def _apply_debug_spill(cmd: dict[str, Any]) -> dict[str, Any]:
 
 
 def _echo_json(obj: Any, *, command_id: str | None = None) -> None:
-    """Print one JSON line; spill debug_html from event payloads to /tmp."""
+    """Print one JSON line; spill debug_html from event payloads to reports/_debug."""
     try:
         to_print = obj
         if (

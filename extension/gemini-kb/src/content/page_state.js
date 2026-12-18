@@ -10,8 +10,11 @@ const HASH_ACTIVE_KEY = "__KB_CONTENT_HASH_ACTIVE";
 const LISTENER_KEY = "__KB_CONTENT_LISTENER";
 const THROW_ABORT_KEY = "__kbThrowIfRemoteAborted";
 
-/** Create or adopt the page bag once per module load (migrate missing fields). */
-const initCs = () => {
+/**
+ * Single source of truth: always create/migrate and return globalThis[CS_KEY].
+ * Never fall back to a detached module-local bag.
+ */
+const cs = () => {
   const created = {
     generation: 0,
     remoteAborted: false,
@@ -35,9 +38,6 @@ const initCs = () => {
   }
   return existing;
 };
-
-const bag = initCs();
-const cs = () => globalThis[CS_KEY] || bag;
 
 export const buildContentHash = () =>
   (typeof globalThis !== "undefined" && globalThis[BUILD_META_KEY]?.contentHash) || "";
