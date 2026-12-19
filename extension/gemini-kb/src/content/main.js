@@ -7,6 +7,7 @@ import {
   EventType,
   Effort,
   ExtractSource,
+  ModelSelectPhase,
   MsgType,
   SearchSource,
   TrustedAction,
@@ -2187,7 +2188,10 @@ const selectModelForQuery = async (params, emit) => {
     return { modelRequested, effortRequested, modelActualLabel };
   }
   Page.throwIfRemoteAborted();
-  await emit(EventType.MODEL_SELECTED, { phase: "opening", model: modelRequested });
+  await emit(EventType.MODEL_SELECTED, {
+    phase: ModelSelectPhase.OPENING,
+    model: modelRequested,
+  });
   const sel = await Models.selectModelAndEffort(
     modelRequested,
     effortRequested || Effort.MEDIUM,

@@ -2,7 +2,13 @@
  * Gemini model / effort picker helpers (DOM-fragile; shared scrape + select).
  */
 import * as H from "../human/index.js";
-import { Effort, EventType, sampleGauss, Gauss } from "../shared/constants.js";
+import {
+  Effort,
+  EventType,
+  ModelSelectPhase,
+  sampleGauss,
+  Gauss,
+} from "../shared/constants.js";
 import { pollUntil } from "../shared/poll.js";
 import {
   getRemoteAbortSignal,
@@ -729,89 +735,323 @@ const findThinkingSubmenuTrigger = () => {
   return null;
 };
 
+const thinkingTriggerEl = (trigger) =>
+  trigger ? clickableMenuEl(trigger.el) || trigger.el : null;
+
+const thinkingControlledPanel = (triggerOrEl) => {
+  const el = triggerOrEl?.el || triggerOrEl;
+  if (!el?.getAttribute) return null;
+  const cid = el.getAttribute("aria-controls");
+  if (!cid) return null;
+  return document.getElementById(cid);
+};
+
+/** Menu rows from one root (Thinking aria-controls panel or any menu pane). */
+const itemsFromMenuRoot = (root) => {
+  if (!root?.querySelectorAll) return [];
+  const items = [];
+  const seen = new Set();
+  const push = (el, label) => {
+    const t = normalizeModelLabel(label);
+    if (!t || t.length > 120) return;
+    if (isJunkChromeLabel(t)) return;
+    if (seen.has(t)) return;
+    seen.add(t);
+    items.push({ el, label: t, locked: isLocked(el) || isEffectivelyLocked(el) });
+  };
+  for (const el of root.querySelectorAll(
+    '[role="menuitem"], [role="option"], [role="menuitemradio"], [mat-menu-item], button, [role="button"], a, gem-menu-item'
+  )) {
+    const primary = el.querySelector?.(".picker-primary-text");
+    const secondary = el.querySelector?.(".picker-secondary-text");
+    const t = primary
+      ? `${primary.textContent || ""} ${secondary?.textContent || ""}`.replace(/\s+/g, " ").trim()
+      : (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
+    if (t) push(el, t);
+  }
+  return items;
+};
+
+/** Known effort token, or slug of primary text for unknown UI labels. */
+const effortTokenFromRow = (item) => {
+  const known =
+    effortTokenFromPrimary(item) ||
+    effortFromLabel(effortPrimaryText(item)) ||
+    effortFromLabel(item?.label);
+  if (known) return known;
+  const primary = effortPrimaryText(item) || String(item?.label || "");
+  const slug = slugify(primary);
+  if (!slug || slug === "thinking" || slug.startsWith("thinking-")) return null;
+  // Prefer first segment ("extra-thorough" → keep full slug if short).
+  return slug.length <= 32 ? slug : slug.split("-").slice(0, 3).join("-");
+};
+
+/** Candidate effort choice inside the Thinking panel (not models / trigger). */
+const isPanelEffortCandidate = (item) => {
+  if (!item?.el || isEffectivelyLocked(item.el)) return false;
+  const full = String(item.label || "").replace(/\s+/g, " ").trim();
+  const primary = effortPrimaryText(item);
+  if (!full && !primary) return false;
+  if (THINKING_MENU_RE.test(full) || THINKING_MENU_RE.test(primary)) return false;
+  if (isModelRowLabel(full) || looksLikeModelLabel(full)) return false;
+  if (isJunkChromeLabel(full)) return false;
+  if (isStrictEffortRow(item)) return true;
+  if (isEffortOnlyLabel(full) || isEffortOnlyLabel(primary)) return true;
+  // Short non-model row mounted in the effort submenu.
+  return full.length > 0 && full.length <= 48;
+};
+
+/**
+ * Discover every available effort row after Thinking may be open.
+ * Panel rows (loose) + global strict rows. Does not invent High.
+ */
+const collectEffortDiscovery = () => {
+  const rows = [];
+  const labels = [];
+  const tokens = [];
+  const seenLabel = new Set();
+  const seenTok = new Set();
+  const seenEl = new Set();
+
+  const push = (item, loose) => {
+    if (!item?.el || seenEl.has(item.el)) return;
+    const ok = loose ? isPanelEffortCandidate(item) : isStrictEffortRow(item);
+    if (!ok) return;
+    const tok = effortTokenFromRow(item);
+    if (!tok) return;
+    seenEl.add(item.el);
+    rows.push(item);
+    const lab = effortPrimaryText(item) || item.label;
+    if (lab && !seenLabel.has(lab)) {
+      seenLabel.add(lab);
+      labels.push(lab);
+    }
+    if (!seenTok.has(tok)) {
+      seenTok.add(tok);
+      tokens.push(tok);
+    }
+  };
+
+  const trigger = findThinkingSubmenuTrigger();
+  const triggerEl = thinkingTriggerEl(trigger);
+  const panel = thinkingControlledPanel(triggerEl) || thinkingControlledPanel(trigger?.el);
+  if (panel) {
+    for (const it of itemsFromMenuRoot(panel)) push(it, true);
+  }
+  for (const it of allMenuItemsMerged()) push(it, false);
+
+  return {
+    rows,
+    labels,
+    tokens,
+    trigger,
+    triggerEl,
+    panel,
+    expanded: !!(triggerEl && submenuExpanded(triggerEl)),
+  };
+};
+
+const markThinkingOpened = (thinking, triggerEl) => {
+  if (triggerEl && submenuExpanded(triggerEl)) thinking.openedOnce = true;
+};
+
 const openThinkingLevelIfNeeded = async (opts = {}) => {
   const debug = !!opts.debug;
-  // Shared across the calls waitEffortRowsStable makes for one settle.
-  const thinking = opts.thinking || { clicked: false };
+  // Shared across waitEffortRowsStable — never toggle-close an opened submenu.
+  const thinking = opts.thinking || {
+    clicked: false,
+    hovered: false,
+    openedOnce: false,
+    retried: false,
+    stoleFocus: false,
+  };
   const pollMax = debug ? 2 : msLeft(opts) < 8000 ? 3 : 10;
-  let rows = collectStrictEffortRows(allMenuItemsMerged());
-  if (rows.length) return rows;
+
+  let disc = collectEffortDiscovery();
+  if (disc.rows.length) return disc.rows;
+
   if (!pickerIsOpen()) {
-    if (opts.stop?.() || msLeft(opts) <= 0) return rows;
+    if (opts.stop?.() || msLeft(opts) <= 0) return disc.rows;
     await openPicker(opts);
     await sleepGauss(opts, Gauss.pickerSettle);
-    rows = collectStrictEffortRows(allMenuItemsMerged());
-    if (rows.length || opts.stop?.() || msLeft(opts) <= 0) return rows;
+    disc = collectEffortDiscovery();
+    if (disc.rows.length || opts.stop?.() || msLeft(opts) <= 0) return disc.rows;
   }
-  // Flat menus paint Low/Medium/High as siblings. Brief wait, then — if
-  // they never appear — open the Thinking submenu. High now lives behind
-  // that aria-haspopup menuitem; one click per settle, a second click closes it.
+
+  // Flat menus paint Low/Medium/High as siblings — brief wait before Thinking.
   const preMax = debug ? 1 : msLeft(opts) < 8000 ? 2 : 6;
-  for (let i = 0; i < preMax && !rows.length; i++) {
-    if (opts.stop?.() || msLeft(opts) <= 0) return rows;
+  for (let i = 0; i < preMax && !disc.rows.length; i++) {
+    if (opts.stop?.() || msLeft(opts) <= 0) return disc.rows;
     throwIfRemoteAborted();
-    rows = collectStrictEffortRows(allMenuItemsMerged());
-    if (rows.length) return rows;
-    if (!(await sleepGauss(opts, Gauss.menuPoll))) return rows;
+    disc = collectEffortDiscovery();
+    if (disc.rows.length) return disc.rows;
+    if (!(await sleepGauss(opts, Gauss.menuPoll))) return disc.rows;
   }
-  if (!thinking.clicked && !opts.stop?.() && msLeft(opts) > 0) {
+
+  // Only success is non-empty rows — aria-expanded alone is not a scrape.
+  const pollForEffortRows = async (triggerEl, confirmMax) => {
+    for (let k = 0; k < confirmMax; k++) {
+      if (opts.stop?.() || msLeft(opts) <= 0) break;
+      throwIfRemoteAborted();
+      const el = thinkingTriggerEl(findThinkingSubmenuTrigger()) || triggerEl;
+      markThinkingOpened(thinking, el);
+      disc = collectEffortDiscovery();
+      if (disc.rows.length) return disc.rows;
+      if (!(await sleepGauss(opts, Gauss.menuPoll))) break;
+    }
+    return collectEffortDiscovery().rows;
+  };
+
+  const tryOpenThinking = async () => {
     const trigger = findThinkingSubmenuTrigger();
-    if (trigger) {
-      const triggerEl = clickableMenuEl(trigger.el) || trigger.el;
-      // Already expanded: a second click closes the submenu.
-      const alreadyOpen = submenuExpanded(triggerEl) || submenuExpanded(trigger.el);
+    const triggerEl = thinkingTriggerEl(trigger);
+    if (!triggerEl) return collectEffortDiscovery().rows;
+    markThinkingOpened(thinking, triggerEl);
+
+    // Already expanded / previously opened: poll only — never press (toggle closes).
+    if (submenuExpanded(triggerEl) || thinking.openedOnce) {
+      return pollForEffortRows(triggerEl, debug ? 4 : 10);
+    }
+
+    // P0: trusted MOVE opens hover menus; do not click while expanded.
+    if (!thinking.hovered) {
+      thinking.hovered = true;
+      try {
+        await H.humanMoveTo(triggerEl);
+      } catch {
+        /* fall through to click-if-still-collapsed */
+      }
+      await sleepGauss(opts, Gauss.effortSettle);
+      markThinkingOpened(thinking, triggerEl);
+      disc = collectEffortDiscovery();
+      if (disc.rows.length) return disc.rows;
+      if (submenuExpanded(triggerEl)) {
+        thinking.openedOnce = true;
+        return pollForEffortRows(triggerEl, debug ? 4 : 10);
+      }
+    }
+
+    // Click only if still collapsed after hover settle.
+    if (!thinking.clicked && !submenuExpanded(triggerEl) && !thinking.openedOnce) {
       thinking.clicked = true;
-      if (!alreadyOpen) await H.humanClick(triggerEl);
-      const confirmMax = debug ? 2 : 5;
-      for (let k = 0; k < confirmMax; k++) {
-        if (opts.stop?.() || msLeft(opts) <= 0) break;
-        throwIfRemoteAborted();
-        rows = collectStrictEffortRows(allMenuItemsMerged());
+      try {
+        await H.humanClick(triggerEl, { forceCdp: true });
+      } catch {
+        await H.humanClick(triggerEl);
+      }
+      await sleepGauss(opts, Gauss.effortSettle);
+      markThinkingOpened(thinking, triggerEl);
+      disc = collectEffortDiscovery();
+      if (disc.rows.length) return disc.rows;
+      if (submenuExpanded(triggerEl)) {
+        thinking.openedOnce = true;
+        return pollForEffortRows(triggerEl, debug ? 4 : 10);
+      }
+      try {
+        await H.humanKey(triggerEl, "ArrowRight");
+      } catch {
+        /* ignore */
+      }
+      await sleepGauss(opts, Gauss.menuPoll);
+      markThinkingOpened(thinking, triggerEl);
+      if (submenuExpanded(triggerEl)) thinking.openedOnce = true;
+    }
+
+    return pollForEffortRows(triggerEl, debug ? 3 : 8);
+  };
+
+  if (!opts.stop?.() && msLeft(opts) > 0) {
+    let rows = await tryOpenThinking();
+    if (rows.length) return rows;
+
+    // Empty after hover/click: move off and back once — do not click again.
+    if (!thinking.retried && !opts.stop?.() && msLeft(opts) > 0) {
+      thinking.retried = true;
+      try {
+        await H.wanderPointer();
+      } catch {
+        /* ignore */
+      }
+      await sleepGauss(opts, Gauss.menuPoll);
+      const trig = thinkingTriggerEl(findThinkingSubmenuTrigger());
+      if (trig && !thinking.openedOnce && !submenuExpanded(trig) && !thinking.stoleFocus) {
+        thinking.stoleFocus = true;
+        try {
+          await H.focusTab({ stealOsFocus: true });
+        } catch {
+          /* ignore */
+        }
+      }
+      if (trig) {
+        thinking.hovered = false;
+        try {
+          await H.humanMoveTo(trig);
+        } catch {
+          /* ignore */
+        }
+        await sleepGauss(opts, Gauss.effortSettle);
+        markThinkingOpened(thinking, trig);
+        if (submenuExpanded(trig)) thinking.openedOnce = true;
+        rows = await pollForEffortRows(trig, debug ? 4 : 10);
         if (rows.length) return rows;
-        if (!(await sleepGauss(opts, Gauss.menuPoll))) break;
       }
     }
   }
-  for (let i = 0; i < pollMax && !rows.length; i++) {
+
+  for (let i = 0; i < pollMax; i++) {
     if (opts.stop?.() || msLeft(opts) <= 0) break;
     throwIfRemoteAborted();
-    rows = collectStrictEffortRows(allMenuItemsMerged());
-    if (rows.length) break;
+    disc = collectEffortDiscovery();
+    if (disc.rows.length) break;
     if (!(await sleepGauss(opts, Gauss.menuPoll))) break;
   }
-  return rows;
+  return collectEffortDiscovery().rows;
 };
 
 /** Wait until effort rows are stable (2 consecutive non-empty scrapes) or short settle. */
 const waitEffortRowsStable = async (opts = {}) => {
   const debug = !!opts.debug;
-  const loopMax = debug ? 3 : msLeft(opts) < 8000 ? 4 : 12;
-  const thinking = { clicked: false };
-  let prevLen = -1;
+  const loopMax = debug ? 3 : msLeft(opts) < 8000 ? 5 : 14;
+  const thinking = {
+    clicked: false,
+    hovered: false,
+    openedOnce: false,
+    retried: false,
+    stoleFocus: false,
+  };
+  let prevKey = "";
   let streak = 0;
+  let emptyPolls = 0;
   for (let i = 0; i < loopMax; i++) {
     if (opts.stop?.() || msLeft(opts) <= 0) break;
     throwIfRemoteAborted();
     const rows = await openThinkingLevelIfNeeded({ ...opts, thinking });
-    if (!rows.length) {
-      if (i === 0) {
-        // First probe empty: one confirm scrape, then stop. Do not reopen 12×.
-        await sleepGauss(opts, Gauss.effortSettle);
-        throwIfRemoteAborted();
-        return collectStrictEffortRows(allMenuItemsMerged());
-      }
-      prevLen = -1;
+    const disc = collectEffortDiscovery();
+    // P1: only non-empty discovery counts — ignore aria-expanded-only.
+    const useRows = disc.rows.length ? disc.rows : rows;
+    const key = disc.tokens.join(",") || useRows.map((r) => r.label).join("|");
+    const trig = thinkingTriggerEl(disc.trigger || findThinkingSubmenuTrigger());
+    if (trig && submenuExpanded(trig)) thinking.openedOnce = true;
+
+    if (!useRows.length) {
+      emptyPolls += 1;
+      // Keep polling the confirm window while expanded/empty; give up after budget loops.
+      if (emptyPolls >= (debug ? 3 : 8)) return [];
+      prevKey = "";
       streak = 0;
-    } else if (rows.length === prevLen) {
-      streak += 1;
-      if (streak >= 1) return rows; // this + previous = 2 consecutive
     } else {
-      streak = 0;
-      prevLen = rows.length;
+      emptyPolls = 0;
+      if (key && key === prevKey) {
+        streak += 1;
+        if (streak >= 1) return useRows;
+      } else {
+        streak = 0;
+        prevKey = key;
+      }
     }
     if (!(await sleepGauss(opts, Gauss.effortSettle))) break;
   }
-  return collectStrictEffortRows(allMenuItemsMerged());
+  return collectEffortDiscovery().rows;
 };
 
 const formatEffortAvailability = (seenLabels, clickableRows) => {
@@ -825,26 +1065,50 @@ const formatEffortAvailability = (seenLabels, clickableRows) => {
 };
 
 /**
- * Per-model proof that High is selectable. Prefer detect-without-click.
- * Only click High if required to expose it, then restore prior effort.
- * Wall clock is ~20–25s. On expiry return { high: false, timed_out: true }
- * and close the picker — never burn the list-models CLI timeout.
+ * Per-model effort discovery: select model, open Thinking, scrape every
+ * available effort row. Prefer detect-without-click for High; only click High
+ * if needed to expose it, then restore prior effort.
+ * Wall clock is ~20–25s. On expiry return timed_out — never burn list-models CLI timeout.
  */
 const probeModelHighEffort = async (model) => {
   const budgetMs = sampleGauss(22_500, 1_000, 20_000, 25_000);
   const deadlineAt = Date.now() + budgetMs;
   const gate = { stop: false };
   const probeOpts = { deadlineAt, stop: () => gate.stop };
-  const result = { high: false, restore_failed: false, seen: [], timed_out: false };
+  const result = {
+    high: false,
+    efforts: [],
+    labels: [],
+    restore_failed: false,
+    seen: [],
+    timed_out: false,
+  };
   let timer;
   let snapshot = null;
 
   const expired = () => gate.stop || msLeft(probeOpts) <= 0;
+  const applyDiscovery = (disc) => {
+    result.labels = [...(disc.labels || [])];
+    result.seen = [...(disc.labels || [])];
+    result.efforts = [...(disc.tokens || [])];
+    result.high = result.efforts.includes(Effort.HIGH) || result.efforts.includes("high");
+  };
   const markTimeout = () => {
     result.timed_out = true;
-    result.high = false;
+    // Keep any efforts already scraped before the wall clock.
+    result.high = result.efforts.includes("high");
     return result;
   };
+  const snapOf = (value) => ({
+    high: !!value?.high,
+    efforts: [...(value?.efforts || [])],
+    labels: [...(value?.labels || value?.seen || [])],
+    restore_failed: !!value?.restore_failed,
+    seen: [...(value?.seen || value?.labels || [])],
+    timed_out: !!value?.timed_out,
+    thinking_expanded: !!value?.thinking_expanded,
+    panel_chars: Number(value?.panel_chars) || 0,
+  });
 
   const body = async () => {
     try {
@@ -871,28 +1135,44 @@ const probeModelHighEffort = async (model) => {
         await dismissUnlockPopup();
         return result;
       }
+      // Selecting a model sometimes closes the picker — reopen so Thinking is reachable.
+      if (!pickerIsOpen()) {
+        await openPicker(probeOpts);
+        if (expired()) return markTimeout();
+        await sleepGauss(probeOpts, Gauss.pickerSettle);
+      }
 
       const effortRows = await waitEffortRowsStable(probeOpts);
-      result.seen = effortRows.map((i) => i.label);
+      const disc = collectEffortDiscovery();
+      applyDiscovery(disc);
+      result.thinking_expanded = !!disc.expanded;
+      result.panel_chars = String(disc.panel?.innerText || "").length;
+      if (!result.labels.length && effortRows.length) {
+        result.labels = effortRows.map((i) => effortPrimaryText(i) || i.label);
+        result.seen = [...result.labels];
+        result.efforts = [
+          ...new Set(effortRows.map((i) => effortTokenFromRow(i)).filter(Boolean)),
+        ];
+        result.high = result.efforts.includes("high");
+      }
       if (expired()) return markTimeout();
-      const highRow = effortRows.find((i) => matchWantEffort(i, Effort.HIGH));
-      if (highRow) {
-        // Visible unlocked High — advertise without clicking when possible.
-        result.high = true;
+      if (result.efforts.length) {
+        // Panel opened — stamp whatever is available; do not invent High.
         return result;
       }
 
-      // Some UIs only expose High after selecting it — click then restore.
+      // Empty discovery: some UIs only expose High after selecting it — click then restore.
       const priorTok =
-        effortRows.map((i) => effortTokenFromPrimary(i)).find((t) => t && t !== "high") ||
+        effortRows.map((i) => effortTokenFromRow(i)).find((t) => t && t !== "high") ||
         DEFAULT_EFFORT;
-      const anyHighish = allMenuItemsMerged().find(
-        (i) =>
-          !i.locked &&
-          !isEffectivelyLocked(i.el) &&
-          isEffortOnlyLabel(i.label) &&
-          matchWantEffort(i, "high")
-      );
+      const anyHighish = collectEffortDiscovery().rows.find((i) => matchWantEffort(i, "high")) ||
+        allMenuItemsMerged().find(
+          (i) =>
+            !i.locked &&
+            !isEffectivelyLocked(i.el) &&
+            isEffortOnlyLabel(i.label) &&
+            matchWantEffort(i, "high")
+        );
       if (!anyHighish) return result;
 
       await H.humanClick(clickableMenuEl(anyHighish.el));
@@ -902,6 +1182,7 @@ const probeModelHighEffort = async (model) => {
       if (expired()) return markTimeout();
       if (findUnlockPopup()) {
         await dismissUnlockPopup();
+        applyDiscovery(collectEffortDiscovery());
         return result;
       }
 
@@ -913,6 +1194,7 @@ const probeModelHighEffort = async (model) => {
         if (!pickerIsOpen()) await openPicker(probeOpts);
         if (expired()) return markTimeout();
         const rows = await waitEffortRowsStable(probeOpts);
+        applyDiscovery(collectEffortDiscovery());
         const prior = rows.find((i) => matchWantEffort(i, priorTok));
         if (prior) {
           await H.humanClick(clickableMenuEl(prior.el));
@@ -931,6 +1213,8 @@ const probeModelHighEffort = async (model) => {
         result.high = false;
         return result;
       }
+      applyDiscovery(collectEffortDiscovery());
+      if (!result.efforts.includes("high")) result.efforts = [...result.efforts, "high"];
       result.high = true;
       return result;
     } catch (err) {
@@ -950,23 +1234,13 @@ const probeModelHighEffort = async (model) => {
     return await Promise.race([
       body().then((value) => {
         if (snapshot) return snapshot;
-        snapshot = {
-          high: !!value?.high,
-          restore_failed: !!value?.restore_failed,
-          seen: [...(value?.seen || [])],
-          timed_out: !!value?.timed_out,
-        };
+        snapshot = snapOf(value);
         return snapshot;
       }),
       new Promise((resolve) => {
         timer = setTimeout(() => {
           gate.stop = true;
-          snapshot = {
-            high: false,
-            restore_failed: !!result.restore_failed,
-            seen: [...result.seen],
-            timed_out: true,
-          };
+          snapshot = snapOf({ ...result, timed_out: true });
           resolve(snapshot);
         }, budgetMs);
       }),
@@ -1005,7 +1279,7 @@ const listUnlockedModels = async (params = {}, emit) => {
   for (let attempt = 0; attempt < scrapeAttempts; attempt++) {
     throwIfRemoteAborted();
     if (attempt > 0) await closePickerIfOpen();
-    await ping({ phase: "scrape", attempt });
+    await ping({ phase: ModelSelectPhase.SCRAPE, attempt });
     const scraped = await scrapePickerRaw({ debug: debugMode });
     locked = scraped.locked;
     const discovered = discoverEffortLevelsSeen(scraped.raw);
@@ -1050,21 +1324,36 @@ const listUnlockedModels = async (params = {}, emit) => {
   let probeTimedOut = false;
   for (const m of probe_targets) {
     throwIfRemoteAborted();
-    await ping({ phase: "probe", model: m.label });
+    await ping({ phase: ModelSelectPhase.PROBE, model: m.label });
     await H.sleep(H.sampleGauss(180, 50, 90, 320));
     const probe = await probeModelHighEffort(m);
     await ping({
-      phase: "probe_done",
+      phase: ModelSelectPhase.PROBE_DONE,
       model: m.label,
       high: !!probe.high,
+      efforts: probe.efforts || [],
       timed_out: !!probe.timed_out,
+      thinking_expanded: !!probe.thinking_expanded,
+      panel_chars: probe.panel_chars || 0,
     });
     if (probe.timed_out) probeTimedOut = true;
+    debug.probe_thinking_expanded = !!probe.thinking_expanded;
+    debug.probe_panel_chars = probe.panel_chars || 0;
     if (probe.restore_failed) {
       probe_restore_failed.push(m.id || m.label);
     }
-    if (probe.high && !m.efforts.includes("high")) {
-      m.efforts = [...m.efforts, "high"];
+    // Stamp every discovered effort token (not High-only).
+    const discovered = [...(probe.efforts || [])];
+    if (probe.high && !discovered.includes("high")) discovered.push("high");
+    if (discovered.length) {
+      m.efforts = [...new Set([...(m.efforts || []), ...discovered])];
+    }
+    const seenLabels = probe.labels || probe.seen || [];
+    if (seenLabels.length) {
+      effort_levels_seen = [...new Set([...effort_levels_seen, ...seenLabels])];
+    }
+    if (discovered.length) {
+      thinking_levels = [...new Set([...thinking_levels, ...discovered])];
     }
   }
   if (probe_restore_failed.length) {
@@ -1085,7 +1374,11 @@ const listUnlockedModels = async (params = {}, emit) => {
       let restoreTimer;
       try {
         throwIfRemoteAborted();
-        await ping({ phase: "restore_model", model: priorModelLabel, effort: priorEffort });
+        await ping({
+          phase: ModelSelectPhase.RESTORE_MODEL,
+          model: priorModelLabel,
+          effort: priorEffort,
+        });
         const sel = await Promise.race([
           selectModelAndEffort(priorModelLabel, priorEffort, {
             budgetMs: restoreBudgetMs,

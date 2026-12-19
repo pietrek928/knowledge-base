@@ -259,6 +259,53 @@ const humanScrollNudge = async (root) => {
   await humanScrollInRoot(target, upFirst ? b : -b);
 };
 
+/** Trusted pointer move onto el (no press) — CDK nested menus often open on hover. */
+const humanMoveTo = async (el) => {
+  if (!el) throw new Error("humanMoveTo: missing element");
+  await scrollIntoViewHuman(el);
+  const rect = el.getBoundingClientRect();
+  const x = rect.left + rect.width * rand(0.3, 0.7);
+  const y = rect.top + rect.height * rand(0.3, 0.7);
+  const cur = cursor();
+  const path = bezierPoints(cur.x, cur.y, x, y, Math.floor(rand(10, 20)));
+  const trusted = await callTrusted(TrustedAction.MOVE, {
+    path: path.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) })),
+  });
+  cur.x = x;
+  cur.y = y;
+  if (trusted?.ok) return;
+  const skipWalk = document.visibilityState !== "visible" || !document.hasFocus();
+  if (!skipWalk) {
+    let prev = { x: cur.x, y: cur.y };
+    for (const p of path) {
+      const target = document.elementFromPoint(p.x, p.y) || el;
+      dispatchPointer(target, "pointermove", p.x, p.y, 0, prev);
+      prev = p;
+      await sleep(sampleGauss(12, 4, 6, 28));
+    }
+  } else {
+    dispatchPointer(el, "pointermove", x, y, 0, cur);
+  }
+  el.dispatchEvent(
+    new MouseEvent("mouseover", {
+      bubbles: true,
+      cancelable: true,
+      view: window,
+      clientX: x,
+      clientY: y,
+    })
+  );
+  el.dispatchEvent(
+    new MouseEvent("mouseenter", {
+      bubbles: false,
+      cancelable: true,
+      view: window,
+      clientX: x,
+      clientY: y,
+    })
+  );
+};
+
 const humanClick = async (el, opts = {}) => {
   if (!el) throw new Error("humanClick: missing element");
   const forceCdp = !!opts.forceCdp;
@@ -784,6 +831,7 @@ export {
   humanScrollNudge,
   scrollIntoViewHuman,
   humanClick,
+  humanMoveTo,
   humanType,
   humanKey,
   humanPasteImage,

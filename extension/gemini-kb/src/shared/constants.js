@@ -85,6 +85,15 @@ const EventType = freeze({
   CANCELLED: "cancelled",
 });
 
+/** Payload `phase` on MODEL_SELECTED keepalive / progress events. */
+const ModelSelectPhase = freeze({
+  OPENING: "opening",
+  SCRAPE: "scrape",
+  PROBE: "probe",
+  PROBE_DONE: "probe_done",
+  RESTORE_MODEL: "restore_model",
+});
+
 const Effort = freeze({
   LOW: "low",
   MEDIUM: "medium",
@@ -139,6 +148,7 @@ export {
   CAPABILITIES,
   TrustedAction,
   EventType,
+  ModelSelectPhase,
   CommandStatus,
   Effort,
   EFFORT_VALUES,
