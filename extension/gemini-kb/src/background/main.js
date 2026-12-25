@@ -53,6 +53,8 @@ class SwRuntime {
   lastRegisterOk = null;
   /** Command ids whose CDP must stop. Per-command — never a process-wide flag. */
   cdpAborted = new Set();
+  /** Tab ids this extension opened via chrome.tabs.create (sweep may close only these). */
+  extensionCreatedTabIds = new Set();
   /**
    * Serialize findOrCreateTab + tabId bind. Without this, two reuse-path
    * commands both see empty inFlightTabIds() while tabId is still null and
@@ -98,6 +100,14 @@ class SwRuntime {
 
   abortCdp(commandId) {
     if (commandId) this.cdpAborted.add(String(commandId));
+  }
+
+  noteExtensionCreatedTab(tabId) {
+    if (tabId != null) this.extensionCreatedTabIds.add(tabId);
+  }
+
+  forgetExtensionCreatedTab(tabId) {
+    if (tabId != null) this.extensionCreatedTabIds.delete(tabId);
   }
 
   isCdpAborted(commandId) {
@@ -383,7 +393,20 @@ const dbg = async (tabId, method, params, commandId) => {
       chrome.debugger.sendCommand({ tabId }, method, params),
       new Promise((_, reject) => {
         timer = setTimeout(() => {
-          reject(Object.assign(new Error(`cdp timeout: ${method}`), { cdpTimeout: true }));
+          const cdpType =
+            params && typeof params === "object" && params.type != null
+              ? String(params.type)
+              : undefined;
+          const msg = cdpType
+            ? `cdp timeout: ${method} ${cdpType}`
+            : `cdp timeout: ${method}`;
+          reject(
+            Object.assign(new Error(msg), {
+              cdpTimeout: true,
+              cdpMethod: method,
+              ...(cdpType ? { cdpType } : {}),
+            })
+          );
         }, CDP_CMD_TIMEOUT_MS);
       }),
     ]);
@@ -429,10 +452,73 @@ const trustedMovePath = async (tabId, path, commandId) => {
   }
 };
 
-const trustedClick = async (tabId, { path, x, y }, commandId) => {
-  const cid = cdpCommandId(tabId, commandId);
+const cdpBringToFront = async (tabId, commandId) => {
+  if (tabId == null) return false;
+  try {
+    const attached =
+      debuggerSessions.has(tabId) || (await debuggerAttach(tabId));
+    if (!attached && !debuggerSessions.has(tabId)) return false;
+    await dbg(
+      tabId,
+      "Page.bringToFront",
+      {},
+      cdpCommandId(tabId, commandId)
+    );
+    return true;
+  } catch (err) {
+    logWarn("Page.bringToFront failed", String(err?.message ?? err));
+    return false;
+  }
+};
+
+const dispatchDirectClick = async (tabId, x, y, cid) => {
   assertCdpNotAborted(cid);
-  if (!(await debuggerAttach(tabId))) return false;
+  await dbg(
+    tabId,
+    "Input.dispatchMouseEvent",
+    {
+      type: "mouseMoved",
+      x,
+      y,
+      button: "none",
+    },
+    cid
+  );
+  await sleep(sampleGauss(50, 15, 30, 80));
+  assertCdpNotAborted(cid);
+  await dbg(
+    tabId,
+    "Input.dispatchMouseEvent",
+    {
+      type: "mousePressed",
+      x,
+      y,
+      button: "left",
+      clickCount: 1,
+    },
+    cid
+  );
+  await sleep(sampleGauss(70, 20, 40, 120));
+  assertCdpNotAborted(cid);
+  await dbg(
+    tabId,
+    "Input.dispatchMouseEvent",
+    {
+      type: "mouseReleased",
+      x,
+      y,
+      button: "left",
+      clickCount: 1,
+    },
+    cid
+  );
+};
+
+const runTrustedClick = async (tabId, { path, x, y, direct }, cid) => {
+  if (direct) {
+    await dispatchDirectClick(tabId, x, y, cid);
+    return;
+  }
   if (path?.length) await trustedMovePath(tabId, path, cid);
   await sleep(sampleGauss(50, 15, 30, 80));
   assertCdpNotAborted(cid);
@@ -462,7 +548,24 @@ const trustedClick = async (tabId, { path, x, y }, commandId) => {
     },
     cid
   );
-  return true;
+};
+
+const trustedClick = async (tabId, { path, x, y, direct }, commandId) => {
+  const cid = cdpCommandId(tabId, commandId);
+  assertCdpNotAborted(cid);
+  if (!(await debuggerAttach(tabId))) return false;
+
+  try {
+    await runTrustedClick(tabId, { path, x, y, direct }, cid);
+    return true;
+  } catch (err) {
+    if (!err?.cdpTimeout || err?.aborted) throw err;
+    // One retry total: timeout already detached; re-attach, bring to front, direct click.
+    await debuggerAttach(tabId);
+    await cdpBringToFront(tabId, cid);
+    await dispatchDirectClick(tabId, x, y, cid);
+    return true;
+  }
 };
 
 const trustedType = async (tabId, { text, delays }, commandId) => {
@@ -530,6 +633,94 @@ const ATTACH_CLIPBOARD_MS = 4000;
 const ATTACH_SCRIPT_MS = 6000;
 
 /**
+ * Page inject: seed the clipboard with an image. Chrome serializes only this
+ * function — keep it self-contained (globalThis + args, no SW-scope helpers).
+ */
+const seedClipboardImage = async (imageMime, imageB64, clipboardMs) => {
+  const doc = globalThis.document;
+  const ClipboardItemCtor = globalThis.ClipboardItem;
+  try {
+    const bin = atob(imageB64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    if (!bytes.length) throw new Error("decoded image is empty");
+
+    // Chrome clipboard image writes accept image/png only. JPEG (and other
+    // types) hang or reject — transcode before ClipboardItem.
+    const type = String(imageMime || "image/png").split(";")[0].trim().toLowerCase();
+    const src = new Blob([bytes], { type: type || "application/octet-stream" });
+    let pngBlob = src;
+    if (type !== "image/png") {
+      const createBitmap = globalThis.createImageBitmap;
+      if (!createBitmap) throw new Error("createImageBitmap unavailable");
+      const bitmap = await createBitmap(src);
+      try {
+        const canvas = doc.createElement("canvas");
+        canvas.width = bitmap.width || 1;
+        canvas.height = bitmap.height || 1;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("canvas 2d unavailable");
+        ctx.drawImage(bitmap, 0, 0);
+        pngBlob = await new Promise((resolve, reject) => {
+          canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("png transcode failed"))), "image/png");
+        });
+      } finally {
+        try { bitmap.close(); } catch { /* ignore */ }
+      }
+    }
+
+    const composer = doc?.activeElement?.isContentEditable
+      ? doc.activeElement
+      : doc?.querySelector?.(
+          'div[contenteditable="true"][aria-label*="prompt" i], rich-textarea div[contenteditable="true"], div[contenteditable="true"], textarea'
+        );
+    try { composer?.focus?.(); } catch { /* ignore */ }
+
+    // Bound — hidden tabs can leave clipboard.write pending forever.
+    let clipboardOk = false;
+    let timedOut = false;
+    let error = "";
+    if (ClipboardItemCtor && globalThis.navigator?.clipboard?.write) {
+      try {
+        const raced = await Promise.race([
+          globalThis.navigator.clipboard
+            .write([new ClipboardItemCtor({ "image/png": Promise.resolve(pngBlob) })])
+            .then(() => "ok"),
+          new Promise((resolve) => setTimeout(() => resolve("timeout"), clipboardMs)),
+        ]);
+        if (raced === "timeout") timedOut = true;
+        else clipboardOk = raced === "ok";
+      } catch (err) {
+        clipboardOk = false;
+        error = String(err?.message ?? err);
+      }
+    } else {
+      error = "clipboard.write unavailable";
+    }
+    return { ok: true, clipboardOk, timedOut, error, bytes: pngBlob.size || bytes.length, mime: "image/png" };
+  } catch (err) {
+    return { ok: false, clipboardOk: false, timedOut: false, error: String(err?.message ?? err), bytes: 0, mime: imageMime };
+  }
+};
+
+const raceAttachScript = async (scriptP) => {
+  let scriptTimer = null;
+  try {
+    return await Promise.race([
+      scriptP.then((rows) => ({ kind: "ok", rows })),
+      new Promise((resolve) => {
+        scriptTimer = setTimeout(
+          () => resolve({ kind: "timeout" }),
+          ATTACH_SCRIPT_MS
+        );
+      }),
+    ]);
+  } finally {
+    if (scriptTimer != null) clearTimeout(scriptTimer);
+  }
+};
+
+/**
  * Seed the page clipboard with an image (no deprecated execCommand).
  * trustedPaste always follows with CDP Ctrl/Cmd+V.
  */
@@ -542,126 +733,14 @@ const attachComposerImage = async (tabId, { mime, data_base64, name }, commandId
     throw new Error("chrome.scripting.executeScript unavailable for image attach");
   }
   void name;
-  let scriptTimer = null;
   const scriptP = chrome.scripting.executeScript({
     target: { tabId },
     world: "ISOLATED",
     // Runs in the page — use globalThis.* so the SW eslint env stays clean.
-    func: async (imageMime, imageB64, clipboardMs) => {
-      const doc = globalThis.document;
-      const ClipboardItemCtor = globalThis.ClipboardItem;
-      const decode = () => {
-        const bin = atob(imageB64);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        return bytes;
-      };
-      // Chrome clipboard image writes accept image/png only. JPEG (and other
-      // types) hang or reject — transcode before ClipboardItem.
-      const toPngBlob = async (raw, mime) => {
-        const type = String(mime || "image/png").split(";")[0].trim().toLowerCase();
-        const src = new Blob([raw], { type: type || "application/octet-stream" });
-        if (type === "image/png") return src;
-        const createBitmap = globalThis.createImageBitmap;
-        if (!createBitmap) throw new Error("createImageBitmap unavailable");
-        const bitmap = await createBitmap(src);
-        try {
-          const canvas = doc.createElement("canvas");
-          canvas.width = bitmap.width || 1;
-          canvas.height = bitmap.height || 1;
-          const ctx = canvas.getContext("2d");
-          if (!ctx) throw new Error("canvas 2d unavailable");
-          ctx.drawImage(bitmap, 0, 0);
-          return await new Promise((resolve, reject) => {
-            canvas.toBlob((b) => {
-              if (b) resolve(b);
-              else reject(new Error("png transcode failed"));
-            }, "image/png");
-          });
-        } finally {
-          try {
-            bitmap.close();
-          } catch {
-            /* ignore */
-          }
-        }
-      };
-      try {
-        const bytes = decode();
-        if (!bytes.length) throw new Error("decoded image is empty");
-        const pngBlob = await toPngBlob(bytes, imageMime);
-
-        const composer =
-          doc?.activeElement?.isContentEditable
-            ? doc.activeElement
-            : doc?.querySelector?.(
-                'div[contenteditable="true"][aria-label*="prompt" i], rich-textarea div[contenteditable="true"], div[contenteditable="true"], textarea'
-              );
-        try {
-          composer?.focus?.();
-        } catch {
-          /* ignore */
-        }
-
-        // Bound — hidden tabs can leave clipboard.write pending forever.
-        let clipboardOk = false;
-        let timedOut = false;
-        let error = "";
-        if (ClipboardItemCtor && globalThis.navigator?.clipboard?.write) {
-          try {
-            const raced = await Promise.race([
-              globalThis.navigator.clipboard
-                .write([
-                  new ClipboardItemCtor({ "image/png": Promise.resolve(pngBlob) }),
-                ])
-                .then(() => "ok"),
-              new Promise((resolve) => setTimeout(() => resolve("timeout"), clipboardMs)),
-            ]);
-            if (raced === "timeout") timedOut = true;
-            else clipboardOk = raced === "ok";
-          } catch (err) {
-            clipboardOk = false;
-            error = String(err?.message ?? err);
-          }
-        } else {
-          error = "clipboard.write unavailable";
-        }
-
-        return {
-          ok: true,
-          clipboardOk,
-          timedOut,
-          error,
-          bytes: pngBlob.size || bytes.length,
-          mime: "image/png",
-        };
-      } catch (err) {
-        return {
-          ok: false,
-          clipboardOk: false,
-          timedOut: false,
-          error: String(err?.message ?? err),
-          bytes: 0,
-          mime: imageMime,
-        };
-      }
-    },
+    func: seedClipboardImage,
     args: [type, b64, ATTACH_CLIPBOARD_MS],
   });
-  let raced;
-  try {
-    raced = await Promise.race([
-      scriptP.then((rows) => ({ kind: "ok", rows })),
-      new Promise((resolve) => {
-        scriptTimer = setTimeout(
-          () => resolve({ kind: "timeout" }),
-          ATTACH_SCRIPT_MS
-        );
-      }),
-    ]);
-  } finally {
-    if (scriptTimer != null) clearTimeout(scriptTimer);
-  }
+  const raced = await raceAttachScript(scriptP);
   assertCdpNotAborted(cid);
   if (raced?.kind === "timeout") {
     throw Object.assign(new Error("image attach script timed out"), {
@@ -844,7 +923,13 @@ const handleTrustedInput = async (tabId, msg) => {
     if (err?.aborted) return { ok: false, aborted: true };
     if (err?.cdpTimeout) {
       logWarn("trusted input CDP timeout", String(err?.message ?? err));
-      return { ok: false, error: String(err?.message ?? err), cdpTimeout: true };
+      return {
+        ok: false,
+        error: String(err?.message ?? err),
+        cdpTimeout: true,
+        cdpMethod: err.cdpMethod,
+        cdpType: err.cdpType,
+      };
     }
     logWarn("trusted input failed", String(err?.message ?? err));
     return { ok: false, error: String(err?.message ?? err) };
@@ -1110,17 +1195,34 @@ const ensureTabActive = async (tab) => {
 
 /** Window focused + tab active — stall/recovery only. */
 const stealOsFocus = async (tab) => {
-  if (!tab?.id) return tab;
+  if (!tab?.id) return { ok: false, tab, error: "no tab" };
   try {
     if (tab.windowId != null) {
       await chrome.windows.update(tab.windowId, { focused: true });
     }
     const updated = await chrome.tabs.update(tab.id, { active: true });
-    return updated || tab;
+    const next = updated || tab;
+    const brought = await cdpBringToFront(next.id, SW.commandIdForTab(next.id));
+    if (!brought) {
+      return { ok: false, tab: next, error: "Page.bringToFront failed" };
+    }
+    return { ok: true, tab: next };
   } catch (err) {
-    logWarn("stealOsFocus failed", String(err?.message ?? err));
-    return tab;
+    const error = String(err?.message ?? err);
+    logWarn("stealOsFocus failed", error);
+    try {
+      await cdpBringToFront(tab.id, SW.commandIdForTab(tab.id));
+    } catch {
+      /* ignore */
+    }
+    return { ok: false, tab, error };
   }
+};
+
+const createGeminiTab = async (url) => {
+  const tab = await chrome.tabs.create({ url, active: false });
+  SW.noteExtensionCreatedTab(tab?.id);
+  return tab;
 };
 
 /**
@@ -1140,18 +1242,24 @@ const findOrCreateTab = async (conversationId, { forNew, excludeTabIds } = {}) =
         return { tab: t, created: false };
       }
     }
+    // Chrome tab.url can lag the SPA; ping content for the live conversation id.
+    for (const t of tabs) {
+      if (t.id == null || excluded.has(t.id)) continue;
+      try {
+        const ping = await chrome.tabs.sendMessage(t.id, { type: MsgType.PING });
+        if (String(ping?.conversation_id || "").toLowerCase() === want) {
+          return { tab: t, created: false };
+        }
+      } catch {
+        /* tab has no content script yet */
+      }
+    }
     // Matching tab busy / missing — open in background (do not steal focus).
-    const tab = await chrome.tabs.create({
-      url: `https://gemini.google.com/app/${want}`,
-      active: false,
-    });
+    const tab = await createGeminiTab(`https://gemini.google.com/app/${want}`);
     return { tab, created: true };
   }
   if (forNew) {
-    const tab = await chrome.tabs.create({
-      url: "https://gemini.google.com/app",
-      active: false,
-    });
+    const tab = await createGeminiTab("https://gemini.google.com/app");
     return { tab, created: true };
   }
   // reuse any free gemini app tab (leave selection alone)
@@ -1161,10 +1269,7 @@ const findOrCreateTab = async (conversationId, { forNew, excludeTabIds } = {}) =
       return { tab: t, created: false };
     }
   }
-  const tab = await chrome.tabs.create({
-    url: "https://gemini.google.com/app",
-    active: false,
-  });
+  const tab = await createGeminiTab("https://gemini.google.com/app");
   return { tab, created: true };
 };
 
@@ -1272,6 +1377,8 @@ const DEBUG_RESPONSE_KEYS = [
   "debug_url",
   "debug_title",
   "debug_menu",
+  "fail_diag",
+  "composer_text",
 ];
 
 const pickDebugFields = (src) => {
@@ -1281,6 +1388,106 @@ const pickDebugFields = (src) => {
     if (src[k] !== undefined) out[k] = src[k];
   }
   return out;
+};
+
+const requestFailDiag = async (tabId, extras = {}) => {
+  if (tabId == null) return extras && Object.keys(extras).length ? extras : null;
+  try {
+    const r = await chrome.tabs.sendMessage(tabId, { type: MsgType.FAIL_DIAG });
+    if (!r || typeof r !== "object") return extras;
+    const failDiag =
+      r.fail_diag && typeof r.fail_diag === "object"
+        ? { ...r.fail_diag, ...extras, tab_id: extras.tab_id ?? tabId }
+        : extras.fail_diag || null;
+    return {
+      ...pickDebugFields(r),
+      ...(failDiag ? { fail_diag: failDiag } : {}),
+      ...(r.composer_text != null ? { composer_text: r.composer_text } : {}),
+    };
+  } catch {
+    let url = null;
+    let title = null;
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      url = tab?.url || null;
+      title = tab?.title || null;
+    } catch {
+      /* tab gone */
+    }
+    const failDiag = {
+      url,
+      title,
+      conversation_id: geminiUrlHasCid(url)
+        ? (String(url).match(/\/app\/([a-f0-9]+)/i) || [])[1] || null
+        : null,
+      tab_id: extras.tab_id ?? tabId,
+      tab_created: extras.tab_created ?? null,
+      last_delta_phase: extras.last_delta_phase ?? null,
+      fail_diag_unavailable: true,
+    };
+    return {
+      ...(extras && typeof extras === "object" ? extras : {}),
+      fail_diag: failDiag,
+    };
+  }
+};
+
+const geminiUrlHasCid = (url) => /\/app\/[a-f0-9]+(?:[/?#]|$)/i.test(String(url || ""));
+
+const closeTabQuiet = async (tabId) => {
+  if (tabId == null) return;
+  try {
+    await chrome.tabs.remove(tabId);
+  } catch {
+    /* already gone */
+  }
+  SW.forgetExtensionCreatedTab(tabId);
+};
+
+/** Idle leftover /app tabs with unsent composer text and no conversation id. */
+const sweepLeftoverAppTabs = async (exceptTabIds) => {
+  const busy = SW.inFlightTabIds();
+  let tabs;
+  try {
+    tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
+  } catch {
+    return;
+  }
+  const liveIds = new Set();
+  for (const t of tabs) {
+    if (t?.id != null) liveIds.add(t.id);
+  }
+  for (const id of [...SW.extensionCreatedTabIds]) {
+    if (liveIds.has(id)) continue;
+    try {
+      await chrome.tabs.get(id);
+    } catch {
+      SW.forgetExtensionCreatedTab(id);
+    }
+  }
+  for (const t of tabs) {
+    if (t?.id == null) continue;
+    if (!SW.extensionCreatedTabIds.has(t.id)) continue;
+    if (busy.has(t.id)) continue;
+    if (exceptTabIds && exceptTabIds.has(t.id)) continue;
+    const url = String(t.url || "");
+    if (!/gemini\.google\.com\/app/i.test(url)) continue;
+    if (geminiUrlHasCid(url)) continue;
+    try {
+      const ping = await chrome.tabs.sendMessage(t.id, { type: MsgType.PING });
+      if (ping?.conversation_id) continue;
+      const leftover = ping?.composer_unsent === true;
+      if (!leftover) continue;
+      await closeTabQuiet(t.id);
+    } catch {
+      /* tab has no content script or already closed */
+      try {
+        await chrome.tabs.get(t.id);
+      } catch {
+        SW.forgetExtensionCreatedTab(t.id);
+      }
+    }
+  }
 };
 
 const assertRemoteAllowed = async (commandId) => {
@@ -1323,11 +1530,12 @@ const paceBeforeRemote = async (kind, meta) => {
   }
 };
 
-/** Open/reuse Gemini tab; forNew creates /app (content ensureNewChat clears remounted threads). */
-const openGeminiTabForCommand = async (params, kind, commandId) => {
+const isGeminiAppUrl = (u) => /gemini\.google\.com\/app/i.test(u || "");
+
+/** Bind tabId inside the acquire lock so a peer's exclude set sees it. */
+const acquireGeminiTabForCommand = async (params, kind, commandId) => {
   const forNew = kind === CommandKind.QUERY && !params.conversation_id;
-  // Bind tabId inside the acquire lock so a peer's exclude set sees it.
-  const { tab: openedTab, created } = await SW.withTabAcquire(async () => {
+  const { tab, created } = await SW.withTabAcquire(async () => {
     const excludeTabIds = SW.inFlightTabIds();
     const opened = await findOrCreateTab(params.conversation_id || null, {
       forNew,
@@ -1337,19 +1545,58 @@ const openGeminiTabForCommand = async (params, kind, commandId) => {
     if (meta && opened.tab?.id != null) meta.tabId = opened.tab.id;
     return opened;
   });
-  let tab = openedTab;
-  const isGeminiApp = (u) => /gemini\.google\.com\/app/i.test(u || "");
-  if (!isGeminiApp(tab.url)) {
+  return { tab, created, forNew };
+};
+
+const waitForGeminiAppUrl = async (tab) => {
+  let current = tab;
+  if (!isGeminiAppUrl(current.url)) {
     for (let i = 0; i < 15; i++) {
       await sleepGauss(380, 90, 180, 700);
       try {
-        tab = await chrome.tabs.get(tab.id);
+        current = await chrome.tabs.get(current.id);
       } catch {
         break;
       }
-      if (isGeminiApp(tab.url)) break;
+      if (isGeminiAppUrl(current.url)) break;
     }
   }
+  return current;
+};
+
+const ensureGeminiConversation = async (tab, ping, params) => {
+  const wantCid = (params.conversation_id || "").toLowerCase() || null;
+  let nextPing = ping;
+  if (wantCid && nextPing.conversation_id !== wantCid) {
+    await chrome.tabs.update(tab.id, { url: `https://gemini.google.com/app/${wantCid}` });
+    await sleepGauss(2600, 500, 1600, 4200);
+    nextPing = await waitTabReady(tab.id);
+  }
+  if (wantCid && nextPing.conversation_id !== wantCid) {
+    const deadline = Date.now() + 12_000;
+    while (Date.now() < deadline && nextPing.conversation_id !== wantCid) {
+      await sleepGauss(420, 90, 220, 750);
+      try {
+        nextPing = (await chrome.tabs.sendMessage(tab.id, { type: MsgType.PING })) || nextPing;
+      } catch {
+        nextPing = await waitTabReady(tab.id);
+      }
+    }
+    if (nextPing.conversation_id !== wantCid) {
+      throw new Error(
+        `tab on wrong conversation: have=${nextPing.conversation_id || "none"} want=${wantCid}`
+      );
+    }
+  }
+  return nextPing;
+};
+
+/** Open/reuse Gemini tab; forNew creates /app (content ensureNewChat clears remounted threads). */
+const openGeminiTabForCommand = async (params, kind, commandId) => {
+  const acquired = await acquireGeminiTabForCommand(params, kind, commandId);
+  const tab = await waitForGeminiAppUrl(acquired.tab);
+  const created = acquired.created;
+  const forNew = acquired.forNew;
   await postEvent(commandId, EventType.TAB_OPENED, {
     tabId: tab.id,
     created,
@@ -1364,317 +1611,588 @@ const openGeminiTabForCommand = async (params, kind, commandId) => {
   );
   let ping = await waitTabReady(tab.id);
   if (ping.account) await setState({ account: ping.account });
-
-  const wantCid = (params.conversation_id || "").toLowerCase() || null;
-  if (wantCid && ping.conversation_id !== wantCid) {
-    await chrome.tabs.update(tab.id, { url: `https://gemini.google.com/app/${wantCid}` });
-    await sleepGauss(2600, 500, 1600, 4200);
-    ping = await waitTabReady(tab.id);
-    if (ping.conversation_id && ping.conversation_id !== wantCid) {
-      throw new Error(
-        `tab on wrong conversation: have=${ping.conversation_id} want=${wantCid}`
-      );
-    }
-  }
+  ping = await ensureGeminiConversation(tab, ping, params);
   await postEvent(commandId, EventType.DELTA, {
     tab_ready: true,
     forNew: !!forNew,
     conversation_id: ping.conversation_id || null,
   });
-  return { tab, ping, forNew };
+  return { tab, ping, forNew, created };
+};
+
+const createRemoteCommandCtx = (cmd) => ({
+  cmd,
+  kind: cmd.kind,
+  params: cmd.params || {},
+  commandId: cmd.id,
+  tab: null,
+  tabCreated: false,
+  tabForNew: false,
+  submitted: false,
+  lastFailFields: {},
+  lastDeltaPhase: null,
+  settled: null,
+  settleErr: null,
+  aborted: false,
+  timeoutMs: 0,
+  hardMs: 0,
+  startedAt: 0,
+  idleDeadline: 0,
+  hardDeadline: 0,
+  lastResponseLen: -1,
+  lastThinkingLen: -1,
+  lastStatusPollAt: 0,
+  onMsg: null,
+  sendP: null,
+  response: null,
+});
+
+const commandTabId = (ctx) => ctx.tab?.id ?? SW.inFlight.get(ctx.commandId)?.tabId ?? null;
+
+const failExtras = (ctx) => ({
+  tab_created: ctx.tabCreated,
+  tab_id: commandTabId(ctx),
+  ...(ctx.lastDeltaPhase ? { last_delta_phase: ctx.lastDeltaPhase } : {}),
+});
+
+const mergeFailFields = (ctx, src) => {
+  const picked = pickDebugFields(src);
+  ctx.lastFailFields = { ...ctx.lastFailFields, ...picked };
+  if (src?.fail_diag && typeof src.fail_diag === "object") {
+    ctx.lastFailFields.fail_diag = { ...src.fail_diag, ...failExtras(ctx) };
+  }
+  if (src?.composer_text != null) ctx.lastFailFields.composer_text = src.composer_text;
+};
+
+const recoverTabForFailDiag = async (ctx, tabId) => {
+  if (ctx.tab) return;
+  try {
+    ctx.tab = await chrome.tabs.get(tabId);
+  } catch {
+    /* tab may already be gone */
+  }
+};
+
+const captureFailEvidence = async (ctx) => {
+  const tabId = commandTabId(ctx);
+  if (tabId == null) return ctx.lastFailFields;
+  await recoverTabForFailDiag(ctx, tabId);
+  const got = await requestFailDiag(tabId, failExtras(ctx));
+  if (got) mergeFailFields(ctx, got);
+  return ctx.lastFailFields;
+};
+
+const bumpIdle = (ctx) => {
+  ctx.idleDeadline = Math.min(ctx.hardDeadline, Date.now() + ctx.timeoutMs);
+};
+
+const detachTabQuiet = async (tabId) => {
+  try {
+    await debuggerDetach(tabId);
+  } catch {
+    /* ignore */
+  }
+};
+
+const sendRemoteCancelQuiet = async (ctx, reason) => {
+  try {
+    if (ctx.tab?.id) {
+      await chrome.tabs.sendMessage(ctx.tab.id, {
+        type: MsgType.REMOTE_CANCEL,
+        commandId: ctx.commandId,
+        reason: reason || "cancelled",
+      });
+    }
+  } catch {
+    /* content may already be gone */
+  }
+};
+
+const signalContentCancel = async (ctx, reason) => {
+  ctx.aborted = true;
+  // Abort CDP for this command only. Other in-flight slots keep their sessions.
+  SW.abortCdp(ctx.commandId);
+  if (ctx.tab?.id) await detachTabQuiet(ctx.tab.id);
+  await sendRemoteCancelQuiet(ctx, reason);
+};
+
+const fetchCommandStatus = async (ctx) => {
+  try {
+    const res = await kbFetch(`/ext/commands/${encodeURIComponent(ctx.commandId)}`);
+    if (!res.ok) return null;
+    const body = await res.json();
+    return body?.status || null;
+  } catch {
+    return null;
+  }
+};
+
+const noteDeltaPhase = (ctx, payload) => {
+  const p = payload || {};
+  if (p.submit_phase) ctx.lastDeltaPhase = p.submit_phase;
+  else if (p.compose_phase) ctx.lastDeltaPhase = p.compose_phase;
+};
+
+const bumpIdleOnDelta = (ctx, payload) => {
+  const p = payload || {};
+  // Composing/generating/len growth only — not empty poll ticks or shrinks.
+  if (p.generating || p.composing) bumpIdle(ctx);
+  if (typeof p.response_len === "number" && p.response_len > ctx.lastResponseLen) {
+    ctx.lastResponseLen = p.response_len;
+    bumpIdle(ctx);
+  }
+  if (typeof p.thinking_len === "number" && p.thinking_len > ctx.lastThinkingLen) {
+    ctx.lastThinkingLen = p.thinking_len;
+    bumpIdle(ctx);
+  }
+};
+
+const handleRemoteEvent = (ctx, msg) => {
+  if (!msg || msg.type !== MsgType.REMOTE_EVENT || msg.commandId !== ctx.commandId) return;
+  if (ctx.aborted) return;
+  postEvent(ctx.commandId, msg.eventType, msg.payload);
+  noteDeltaPhase(ctx, msg.payload);
+  switch (msg.eventType) {
+    case EventType.SUBMITTED:
+      ctx.submitted = true;
+      bumpIdle(ctx);
+      break;
+    case EventType.TURN:
+    case EventType.MODEL_SELECTED:
+      bumpIdle(ctx);
+      break;
+    case EventType.DELTA:
+      bumpIdleOnDelta(ctx, msg.payload);
+      break;
+    default:
+      // list-models scrape progress (model_selected phases already handled).
+      if (ctx.kind === CommandKind.LIST_MODELS) bumpIdle(ctx);
+      break;
+  }
+};
+
+const salvageLooksReal = (res) => {
+  const turns = res?.result?.turns;
+  return (
+    !!res?.ok &&
+    Array.isArray(turns) &&
+    res.result?.complete !== false &&
+    turns.some(
+      (t) =>
+        (t.role === "gemini" || t.role === "model") && String(t.text || "").trim()
+    )
+  );
+};
+
+const waitSalvageAfterTimeout = async (ctx) => {
+  const graceUntil = Date.now() + 25_000;
+  while (!ctx.settled && !ctx.settleErr && Date.now() < graceUntil) {
+    await Promise.race([ctx.sendP.catch(() => null), sleepGauss(420, 90, 220, 750)]);
+  }
+  if (salvageLooksReal(ctx.settled)) {
+    ctx.aborted = false;
+    return true;
+  }
+  return false;
+};
+
+const postTimeoutEvidenceDelta = async (ctx) => {
+  // Surface fail_diag on a DELTA so the reaper / CLI can harvest it during salvage.
+  // Do not post TIMEOUT here — salvage success must still be able to DONE.
+  if (!ctx.lastFailFields.fail_diag) return;
+  try {
+    await postEvent(ctx.commandId, EventType.DELTA, {
+      ...ctx.lastFailFields,
+      timeout_evidence: true,
+    });
+  } catch {
+    /* ignore */
+  }
+};
+
+const captureTimeoutEvidenceNow = async (ctx) => {
+  try {
+    await captureFailEvidence(ctx);
+  } catch {
+    /* ignore */
+  }
+  await postTimeoutEvidenceDelta(ctx);
+};
+
+const turnsLookReal = (turns, complete) => {
+  if (!Array.isArray(turns) || !turns.length) return false;
+  if (complete === false) return false;
+  return turns.some(
+    (t) =>
+      (t.role === "gemini" || t.role === "model") && String(t.text || "").trim()
+  );
+};
+
+const initRemoteBudgets = (ctx) => {
+  // Idle + hard share broker timeout_s (DELTA must not overrun the CLI budget).
+  ctx.timeoutMs =
+    Math.max(15, Math.min(600, Number(ctx.cmd.timeout_s) || Number(ctx.params.timeout_s) || 180)) *
+    1000;
+  ctx.hardMs = ctx.timeoutMs;
+  ctx.startedAt = Date.now();
+  ctx.idleDeadline = ctx.startedAt + ctx.timeoutMs;
+  ctx.hardDeadline = ctx.startedAt + ctx.hardMs;
+};
+
+const beginRemoteCommand = async (ctx) => {
+  await postEvent(ctx.commandId, EventType.RUNNING, { kind: ctx.kind });
+  const opened = await openGeminiTabForCommand(ctx.params, ctx.kind, ctx.commandId);
+  ctx.tab = opened.tab;
+  ctx.tabCreated = !!opened.created;
+  ctx.tabForNew = !!opened.forNew;
+  initRemoteBudgets(ctx);
+};
+
+const startContentRemote = (ctx) => {
+  // Broker pops timeout_s from params; re-attach so content shares the same budget.
+  const contentParams = {
+    ...ctx.params,
+    timeout_s: Math.round(ctx.timeoutMs / 1000),
+    tab_created: ctx.tabCreated,
+    tab_id: ctx.tab?.id ?? null,
+  };
+  ctx.sendP = chrome.tabs
+    .sendMessage(ctx.tab.id, {
+      type: MsgType.REMOTE,
+      commandId: ctx.commandId,
+      kind: ctx.kind,
+      params: contentParams,
+    })
+    .then((r) => {
+      ctx.settled = r;
+      return r;
+    })
+    .catch((err) => {
+      ctx.settleErr = err;
+      throw err;
+    });
+};
+
+const handleSettleTimeout = async (ctx, now) => {
+  const secs = Math.round((now - ctx.startedAt) / 1000);
+  const hard = now >= ctx.hardDeadline;
+  await signalContentCancel(ctx, hard ? "timeout_hard" : "timeout_idle");
+  await captureTimeoutEvidenceNow(ctx);
+  if (await waitSalvageAfterTimeout(ctx)) return;
+  throw Object.assign(
+    new Error(
+      `content command timed out after ${secs}s` +
+        (hard ? " (hard cap)" : " (idle — no Gemini progress)")
+    ),
+    { timeout: true }
+  );
+};
+
+const handleBrokerAbortStatus = async (ctx, st) => {
+  await signalContentCancel(ctx, st);
+  await captureTimeoutEvidenceNow(ctx);
+  if (st === CommandStatus.TIMEOUT && (await waitSalvageAfterTimeout(ctx))) return;
+  throw Object.assign(new Error(`command ${st}`), {
+    cancelled: st === CommandStatus.CANCELLED,
+    timeout: st === CommandStatus.TIMEOUT,
+  });
+};
+
+const pollSettleOnce = async (ctx) => {
+  const now = Date.now();
+  if (now >= ctx.hardDeadline || now >= ctx.idleDeadline) {
+    await handleSettleTimeout(ctx, now);
+    return;
+  }
+  // Poll broker so CLI cancel/timeout aborts in-flight content work.
+  if (now - ctx.lastStatusPollAt > 900) {
+    ctx.lastStatusPollAt = now;
+    const st = await fetchCommandStatus(ctx);
+    if (st === CommandStatus.CANCELLED || st === CommandStatus.TIMEOUT) {
+      await handleBrokerAbortStatus(ctx, st);
+      return;
+    }
+  }
+  // Do NOT bumpIdle on empty poll ticks — idle and broker timeout must be able to fire.
+  await Promise.race([ctx.sendP.catch(() => null), sleepGauss(420, 90, 220, 750)]);
+};
+
+const waitForContentSettle = async (ctx) => {
+  startContentRemote(ctx);
+  while (!ctx.settled && !ctx.settleErr) {
+    await pollSettleOnce(ctx);
+  }
+  if (ctx.settleErr) throw ctx.settleErr;
+  if (ctx.aborted) {
+    throw Object.assign(new Error("command cancelled"), { cancelled: true });
+  }
+  ctx.response = ctx.settled;
+};
+
+const markQuerySubmittedFromResponse = (ctx) => {
+  if (ctx.kind !== CommandKind.QUERY) return;
+  const resultCid =
+    ctx.response?.result?.conversation_id || ctx.response?.conversation_id || null;
+  if (resultCid) ctx.submitted = true;
+};
+
+const postRemoteCaptchaOrCancel = async (ctx) => {
+  const response = ctx.response;
+  if (response && response.captcha) {
+    await scheduleCaptchaBackoff("captcha from content");
+    await postEvent(ctx.commandId, EventType.ERROR, {
+      error: response.error || "captcha",
+      captcha: true,
+      ...ctx.lastFailFields,
+    });
+    return true;
+  }
+  if (response && response.cancelled) {
+    await postEvent(ctx.commandId, EventType.CANCELLED, {
+      error: response.error || "command cancelled",
+      cancelled: true,
+      ...ctx.lastFailFields,
+    });
+    return true;
+  }
+  return false;
+};
+
+const finishFailedRemoteResponse = async (ctx) => {
+  mergeFailFields(ctx, ctx.response);
+  if (!ctx.lastFailFields.fail_diag) await captureFailEvidence(ctx);
+  if (await postRemoteCaptchaOrCancel(ctx)) return;
+  await postEvent(ctx.commandId, EventType.ERROR, {
+    error: (ctx.response && ctx.response.error) || "command failed",
+    ...ctx.lastFailFields,
+  });
+};
+
+const rememberQueryDwell = async (ctx, result) => {
+  const replyChars = (result.turns || [])
+    .filter((t) => t.role === "gemini" || t.role === "model")
+    .reduce((n, t) => n + String(t.text || "").length, 0);
+  const promptChars = String(ctx.params.text || "").length;
+  const gap = readingGapMs(replyChars, promptChars);
+  await setState({
+    lastQueryAt: Date.now(),
+    lastReplyChars: replyChars,
+    nextQueryAfter: Date.now() + gap,
+    captchaStrikes: 0,
+  });
+  log("next query after reading dwell", Math.round(gap / 1000), "s");
+};
+
+const ingestQueryIfLive = async (ctx, result) => {
+  // Live ingest for query / search-with-messages — empty/stale must not look like success.
+  if (!turnsLookReal(result.turns, result.complete)) {
+    mergeFailFields(ctx, ctx.response);
+    await captureFailEvidence(ctx);
+    await postEvent(ctx.commandId, EventType.ERROR, {
+      error: "stale or empty extract; refusing success",
+      conversation_id: result.conversation_id || null,
+      turn_count: Array.isArray(result.turns) ? result.turns.length : 0,
+      complete: result.complete,
+      ...ctx.lastFailFields,
+    });
+    return false;
+  }
+  if (result.conversation_id && result.turns) {
+    await ingestTurns({
+      conversationId: result.conversation_id,
+      title: result.title,
+      turns: result.turns,
+      complete: result.complete !== false,
+    });
+    await rememberQueryDwell(ctx, result);
+  }
+  return true;
+};
+
+const ingestSearchRpcTurns = async (ctx, result) => {
+  const extractRpc = result.source === ExtractSource.RPC || result.source === "rpc";
+  if (
+    ctx.kind === CommandKind.SEARCH &&
+    ctx.params.conversation_id &&
+    Array.isArray(result.turns) &&
+    result.turns.length &&
+    result.complete === true &&
+    extractRpc
+  ) {
+    await ingestTurns({
+      conversationId: ctx.params.conversation_id,
+      title: result.title || ctx.params.conversation_id,
+      turns: result.turns,
+      complete: true,
+    });
+  }
+};
+
+const finishRemoteResponse = async (ctx) => {
+  markQuerySubmittedFromResponse(ctx);
+  if (!ctx.response || !ctx.response.ok) {
+    await finishFailedRemoteResponse(ctx);
+    return;
+  }
+  const result = ctx.response.result || {};
+  if (ctx.kind === CommandKind.QUERY) {
+    if (!(await ingestQueryIfLive(ctx, result))) return;
+  }
+  await ingestSearchRpcTurns(ctx, result);
+  if (ctx.aborted) {
+    await captureFailEvidence(ctx);
+    await postEvent(ctx.commandId, EventType.CANCELLED, {
+      error: "command cancelled",
+      ...ctx.lastFailFields,
+    });
+    return;
+  }
+  await postEvent(ctx.commandId, EventType.DONE, result);
+};
+
+const failRemoteCommand = async (ctx, err) => {
+  const msg = String(err?.message ?? err);
+  if (/sorry|captcha/i.test(msg)) {
+    await scheduleCaptchaBackoff("captcha exception");
+  }
+  await captureFailEvidence(ctx);
+  const phaseBit = ctx.lastDeltaPhase ? { last_delta_phase: ctx.lastDeltaPhase } : {};
+  if (err?.cancelled) {
+    await postEvent(ctx.commandId, EventType.CANCELLED, {
+      error: msg,
+      cancelled: true,
+      ...phaseBit,
+      ...ctx.lastFailFields,
+    });
+  } else if (err?.timeout) {
+    await postEvent(ctx.commandId, EventType.TIMEOUT, {
+      error: msg,
+      ...phaseBit,
+      ...ctx.lastFailFields,
+    });
+  } else {
+    await postEvent(ctx.commandId, EventType.ERROR, {
+      error: msg,
+      ...phaseBit,
+      ...ctx.lastFailFields,
+    });
+  }
+};
+
+const recoverRemoteTab = async (ctx) => {
+  // After successful submit, keep the tab for --conversation-id reuse.
+  // Failed New-chat queries close the tab this command created (evidence first).
+  if (ctx.tab?.id) return;
+  const fallbackId = commandTabId(ctx);
+  if (fallbackId == null) return;
+  try {
+    ctx.tab = await chrome.tabs.get(fallbackId);
+  } catch {
+    ctx.tab = { id: fallbackId };
+  }
+};
+
+const refreshTabUrl = async (tab) => {
+  let tabUrl = tab.url || "";
+  try {
+    const fresh = await chrome.tabs.get(tab.id);
+    if (fresh?.url) tabUrl = fresh.url;
+  } catch {
+    /* tab may already be gone */
+  }
+  return tabUrl;
+};
+
+const pingLeftoverTab = async (tabId) => {
+  let pingCid = null;
+  let pingGenerating = false;
+  let pingUserQueries = 0;
+  try {
+    const ping = await chrome.tabs.sendMessage(tabId, { type: MsgType.PING });
+    pingCid = ping?.conversation_id || null;
+    pingGenerating = !!ping?.generating;
+    pingUserQueries = Number(ping?.user_query_count || 0);
+  } catch {
+    /* content script may already be gone */
+  }
+  return { pingCid, pingGenerating, pingUserQueries };
+};
+
+const closeFailedNewChatTab = async (ctx) => {
+  if (!ctx.lastFailFields.fail_diag) {
+    try {
+      await captureFailEvidence(ctx);
+    } catch {
+      /* ignore */
+    }
+  }
+  // New-chat leftovers with no conversation id are unused; keep live threads.
+  const tabUrl = await refreshTabUrl(ctx.tab);
+  const { pingCid, pingGenerating, pingUserQueries } = await pingLeftoverTab(ctx.tab.id);
+  const submitLanded = pingGenerating || pingUserQueries > 0;
+  if (submitLanded) ctx.submitted = true;
+  if (
+    ctx.kind === CommandKind.QUERY &&
+    ctx.tabForNew &&
+    !ctx.submitted &&
+    !geminiUrlHasCid(tabUrl) &&
+    !pingCid &&
+    !submitLanded
+  ) {
+    await closeTabQuiet(ctx.tab.id);
+  }
+  try {
+    await sweepLeftoverAppTabs(new Set(ctx.tab?.id != null ? [ctx.tab.id] : []));
+  } catch {
+    /* ignore */
+  }
+};
+
+const sweepUnsubmittedQueryTabs = async () => {
+  try {
+    await sweepLeftoverAppTabs();
+  } catch {
+    /* ignore */
+  }
+};
+
+const cleanupRemoteTab = async (ctx) => {
+  await recoverRemoteTab(ctx);
+  if (ctx.tab && ctx.tab.id) {
+    await detachTabQuiet(ctx.tab.id);
+    if (ctx.kind === CommandKind.QUERY && !ctx.submitted) {
+      await closeFailedNewChatTab(ctx);
+    }
+  } else if (ctx.kind === CommandKind.QUERY && !ctx.submitted) {
+    await sweepUnsubmittedQueryTabs();
+  }
+};
+
+const runRemoteCommandBody = async (ctx) => {
+  await beginRemoteCommand(ctx);
+  ctx.onMsg = (msg) => handleRemoteEvent(ctx, msg);
+  chrome.runtime.onMessage.addListener(ctx.onMsg);
+  try {
+    await waitForContentSettle(ctx);
+  } finally {
+    chrome.runtime.onMessage.removeListener(ctx.onMsg);
+  }
+  await finishRemoteResponse(ctx);
 };
 
 const runRemoteCommand = async (cmd) => {
-  const kind = cmd.kind;
-  const params = cmd.params || {};
-  const commandId = cmd.id;
+  const ctx = createRemoteCommandCtx(cmd);
   SW.beginRemote();
   try {
-  if (!(await assertRemoteAllowed(commandId))) return;
-  await paceBeforeRemote(kind, SW.inFlight.get(commandId));
-
-  let tab = null;
-  try {
-    await postEvent(commandId, EventType.RUNNING, { kind });
-    ({ tab } = await openGeminiTabForCommand(params, kind, commandId));
-
-    // Idle + hard share broker timeout_s (DELTA must not overrun the CLI budget).
-    const timeoutMs = Math.max(15, Math.min(600, Number(cmd.timeout_s) || Number(params.timeout_s) || 180)) * 1000;
-    const hardMs = timeoutMs;
-    const startedAt = Date.now();
-    let idleDeadline = startedAt + timeoutMs;
-    const hardDeadline = startedAt + hardMs;
-    let lastResponseLen = -1;
-    let lastThinkingLen = -1;
-    let settled = null;
-    let settleErr = null;
-    let aborted = false;
-    let lastStatusPollAt = 0;
-
-    const bumpIdle = () => {
-      idleDeadline = Math.min(hardDeadline, Date.now() + timeoutMs);
-    };
-
-    const signalContentCancel = async (reason) => {
-      aborted = true;
-      // Abort CDP for this command only. Other in-flight slots keep their sessions.
-      SW.abortCdp(commandId);
-      try {
-        if (tab?.id) await debuggerDetach(tab.id);
-      } catch {
-        /* ignore */
-      }
-      try {
-        if (tab?.id) {
-          await chrome.tabs.sendMessage(tab.id, {
-            type: MsgType.REMOTE_CANCEL,
-            commandId,
-            reason: reason || "cancelled",
-          });
-        }
-      } catch {
-        /* content may already be gone */
-      }
-    };
-
-    const fetchCommandStatus = async () => {
-      try {
-        const res = await kbFetch(`/ext/commands/${encodeURIComponent(commandId)}`);
-        if (!res.ok) return null;
-        const body = await res.json();
-        return body?.status || null;
-      } catch {
-        return null;
-      }
-    };
-
-    const onMsg = (msg) => {
-      if (!msg || msg.type !== MsgType.REMOTE_EVENT || msg.commandId !== commandId) return;
-      if (aborted) return;
-      postEvent(commandId, msg.eventType, msg.payload);
-      const p = msg.payload || {};
-      switch (msg.eventType) {
-        case EventType.SUBMITTED:
-        case EventType.TURN:
-        case EventType.MODEL_SELECTED:
-          bumpIdle();
-          break;
-        case EventType.DELTA:
-          // Composing/generating/len growth only — not empty poll ticks or shrinks.
-          if (p.generating || p.composing) bumpIdle();
-          if (typeof p.response_len === "number" && p.response_len > lastResponseLen) {
-            lastResponseLen = p.response_len;
-            bumpIdle();
-          }
-          if (typeof p.thinking_len === "number" && p.thinking_len > lastThinkingLen) {
-            lastThinkingLen = p.thinking_len;
-            bumpIdle();
-          }
-          break;
-        default:
-          // list-models scrape progress (model_selected phases already handled).
-          if (kind === CommandKind.LIST_MODELS) bumpIdle();
-          break;
-      }
-    };
-    chrome.runtime.onMessage.addListener(onMsg);
-
-    // Broker pops timeout_s from params; re-attach so content shares the same budget.
-    const contentParams = { ...params, timeout_s: Math.round(timeoutMs / 1000) };
-    let response;
+    if (!(await assertRemoteAllowed(ctx.commandId))) return;
+    await paceBeforeRemote(ctx.kind, SW.inFlight.get(ctx.commandId));
     try {
-      const sendP = chrome.tabs
-        .sendMessage(tab.id, {
-          type: MsgType.REMOTE,
-          commandId,
-          kind,
-          params: contentParams,
-        })
-        .then((r) => {
-          settled = r;
-          return r;
-        })
-        .catch((err) => {
-          settleErr = err;
-          throw err;
-        });
-
-      const salvageLooksReal = (res) => {
-        const turns = res?.result?.turns;
-        return (
-          !!res?.ok &&
-          Array.isArray(turns) &&
-          res.result?.complete !== false &&
-          turns.some(
-            (t) =>
-              (t.role === "gemini" || t.role === "model") && String(t.text || "").trim()
-          )
-        );
-      };
-      // After the hard/idle cap, give content a short window to snap + extract
-      // a turn the server already finished. Does not extend generation itself.
-      const waitSalvageAfterTimeout = async () => {
-        const graceUntil = Date.now() + 25_000;
-        while (!settled && !settleErr && Date.now() < graceUntil) {
-          await Promise.race([sendP.catch(() => null), sleepGauss(420, 90, 220, 750)]);
-        }
-        if (salvageLooksReal(settled)) {
-          aborted = false;
-          return true;
-        }
-        return false;
-      };
-
-      while (!settled && !settleErr) {
-        const now = Date.now();
-        if (now >= hardDeadline || now >= idleDeadline) {
-          const secs = Math.round((now - startedAt) / 1000);
-          const hard = now >= hardDeadline;
-          await signalContentCancel(hard ? "timeout_hard" : "timeout_idle");
-          if (await waitSalvageAfterTimeout()) break;
-          throw Object.assign(
-            new Error(
-              `content command timed out after ${secs}s` +
-                (hard ? " (hard cap)" : " (idle — no Gemini progress)")
-            ),
-            { timeout: true }
-          );
-        }
-        // Poll broker so CLI cancel/timeout aborts in-flight content work.
-        if (now - lastStatusPollAt > 900) {
-          lastStatusPollAt = now;
-          const st = await fetchCommandStatus();
-          if (st === CommandStatus.CANCELLED || st === CommandStatus.TIMEOUT) {
-            await signalContentCancel(st);
-            if (st === CommandStatus.TIMEOUT && (await waitSalvageAfterTimeout())) break;
-            throw Object.assign(new Error(`command ${st}`), {
-              cancelled: st === CommandStatus.CANCELLED,
-              timeout: st === CommandStatus.TIMEOUT,
-            });
-          }
-        }
-        // Do NOT bumpIdle on empty poll ticks — idle and broker timeout must be able to fire.
-        await Promise.race([sendP.catch(() => null), sleepGauss(420, 90, 220, 750)]);
-      }
-      if (settleErr) throw settleErr;
-      if (aborted) {
-        throw Object.assign(new Error("command cancelled"), { cancelled: true });
-      }
-      response = settled;
+      await runRemoteCommandBody(ctx);
+    } catch (err) {
+      await failRemoteCommand(ctx, err);
     } finally {
-      chrome.runtime.onMessage.removeListener(onMsg);
+      await cleanupRemoteTab(ctx);
     }
-
-    if (!response || !response.ok) {
-      if (response && response.captcha) {
-        await scheduleCaptchaBackoff("captcha from content");
-        await postEvent(commandId, EventType.ERROR, {
-          error: response.error || "captcha",
-          captcha: true,
-        });
-        return;
-      }
-      if (response && response.cancelled) {
-        await postEvent(commandId, EventType.CANCELLED, {
-          error: response.error || "command cancelled",
-          cancelled: true,
-        });
-        return;
-      }
-      await postEvent(commandId, EventType.ERROR, {
-        error: (response && response.error) || "command failed",
-        ...pickDebugFields(response),
-      });
-      return;
-    }
-
-    const result = response.result || {};
-
-    const turnsLookReal = (turns, complete) => {
-      if (!Array.isArray(turns) || !turns.length) return false;
-      if (complete === false) return false;
-      return turns.some(
-        (t) =>
-          (t.role === "gemini" || t.role === "model") && String(t.text || "").trim()
-      );
-    };
-
-    // Live ingest for query / search-with-messages — empty/stale must not look like success.
-    if (kind === CommandKind.QUERY) {
-      if (!turnsLookReal(result.turns, result.complete)) {
-        await postEvent(commandId, EventType.ERROR, {
-          error: "stale or empty extract; refusing success",
-          conversation_id: result.conversation_id || null,
-          turn_count: Array.isArray(result.turns) ? result.turns.length : 0,
-          complete: result.complete,
-        });
-        return;
-      }
-      if (result.conversation_id && result.turns) {
-        await ingestTurns({
-          conversationId: result.conversation_id,
-          title: result.title,
-          turns: result.turns,
-          complete: result.complete !== false,
-        });
-        const replyChars = (result.turns || [])
-          .filter((t) => t.role === "gemini" || t.role === "model")
-          .reduce((n, t) => n + String(t.text || "").length, 0);
-        const promptChars = String(params.text || "").length;
-        const gap = readingGapMs(replyChars, promptChars);
-        await setState({
-          lastQueryAt: Date.now(),
-          lastReplyChars: replyChars,
-          nextQueryAfter: Date.now() + gap,
-          captchaStrikes: 0,
-        });
-        log("next query after reading dwell", Math.round(gap / 1000), "s");
-      }
-    }
-    const extractRpc = result.source === ExtractSource.RPC || result.source === "rpc";
-    if (
-      kind === CommandKind.SEARCH &&
-      params.conversation_id &&
-      Array.isArray(result.turns) &&
-      result.turns.length &&
-      result.complete === true &&
-      extractRpc
-    ) {
-      await ingestTurns({
-        conversationId: params.conversation_id,
-        title: result.title || params.conversation_id,
-        turns: result.turns,
-        complete: true,
-      });
-    }
-
-    if (aborted) {
-      await postEvent(commandId, EventType.CANCELLED, { error: "command cancelled" });
-      return;
-    }
-    await postEvent(commandId, EventType.DONE, result);
-  } catch (err) {
-    const msg = String(err?.message ?? err);
-    if (/sorry|captcha/i.test(msg)) {
-      await scheduleCaptchaBackoff("captcha exception");
-    }
-    if (err?.cancelled) {
-      await postEvent(commandId, EventType.CANCELLED, { error: msg, cancelled: true });
-    } else if (err?.timeout) {
-      await postEvent(commandId, EventType.TIMEOUT, { error: msg });
-    } else {
-      await postEvent(commandId, EventType.ERROR, { error: msg });
-    }
-  } finally {
-    // Keep chat tabs open (closing after send is a bot tell). Detach debugger.
-    if (tab && tab.id) {
-      try {
-        await debuggerDetach(tab.id);
-      } catch {
-        /* ignore */
-      }
-    }
-  }
   } finally {
     SW.endRemote();
   }
@@ -1693,77 +2211,89 @@ const maybeBusyHeartbeat = async () => {
   }
 };
 
+const pollOnce = async () => {
+  // At capacity: skip claim; refresh last_seen so broker TTL (60s) does not
+  // drop browsers[] during long query/pacing (heartbeat alarm alone can miss).
+  if (SW.atCapacity()) {
+    await maybeBusyHeartbeat();
+    await sleepGauss(520, 120, 280, 900);
+    return null;
+  }
+  // Under capacity but still running: keep last_seen fresh between polls.
+  await maybeBusyHeartbeat();
+  if (Date.now() < SW.backoffUntil) {
+    await sleepGauss(2100, 450, 1200, 3500);
+    return null;
+  }
+  const browserId = await ensureBrowserId();
+  let res;
+  try {
+    const waitS = Math.max(8, Math.min(25, Math.round(sampleGauss(18, 4, 10, 24))));
+    res = await kbFetch(
+      `/ext/poll?browser_id=${encodeURIComponent(browserId)}&wait_s=${waitS}`
+    );
+  } catch (err) {
+    logWarn("poll failed", String(err?.message ?? err));
+    await sleepGauss(3200, 700, 1600, 5500);
+    return null;
+  }
+  if (res.status === 204) return null;
+  if (res.status === 429) {
+    const wait = sampleGauss(60_000, 12_000, 35_000, 95_000);
+    SW.backoffUntil = Date.now() + wait;
+    logWarn("poll rate-limited (429); backing off", Math.round(wait / 1000), "s");
+    return null;
+  }
+  if (!res.ok) {
+    logWarn("poll HTTP", res.status);
+    await sleepGauss(2100, 450, 1200, 3500);
+    return null;
+  }
+  const cmd = await res.json();
+  if (!cmd || !cmd.id) return null;
+  return cmd;
+};
+
+const onRemoteCommandSettled = async (cmd) => {
+  // Free the slot as soon as the command settles (cancel included).
+  // Leave cdpAborted set for this id so a late trusted-input turn
+  // cannot resume CDP after the slot is gone. New ids are unaffected.
+  SW.inFlight.delete(cmd.id);
+  await sleepGauss(600, 150, 300, 1200);
+};
+
+const logRemoteCommandFailure = (cmd, err) => {
+  logWarn(
+    "runRemoteCommand failed",
+    cmd.id?.slice?.(0, 8) || cmd.id,
+    String(err?.message ?? err)
+  );
+};
+
+const claimAndLaunch = (cmd) => {
+  // Broker already claimed — always run (do not orphan even if we raced to capacity).
+  log("claimed command", cmd.kind, cmd.id?.slice?.(0, 8) || cmd.id);
+  // Serial query (nothing else claimed) keeps the reading gap. A second
+  // slot skips it — decided here, before either command awaits pacing.
+  const honorQueryGap = cmd.kind === CommandKind.QUERY && SW.inFlight.size === 0;
+  SW.inFlight.set(cmd.id, { tabId: null, honorQueryGap });
+  SW.lastBusyHeartbeatAt = Date.now();
+  // Tracked promise — do not serialize the entire poll loop on one await.
+  const runP = runRemoteCommand(cmd)
+    .catch((err) => logRemoteCommandFailure(cmd, err))
+    .finally(() => onRemoteCommandSettled(cmd));
+  void runP;
+};
+
 const pollLoop = async () => {
   if (SW.pollRunning) return;
   SW.pollRunning = true;
   log("poll loop started");
   try {
     while (true) {
-      // At capacity: skip claim; refresh last_seen so broker TTL (60s) does not
-      // drop browsers[] during long query/pacing (heartbeat alarm alone can miss).
-      if (SW.atCapacity()) {
-        await maybeBusyHeartbeat();
-        await sleepGauss(520, 120, 280, 900);
-        continue;
-      }
-      // Under capacity but still running: keep last_seen fresh between polls.
-      await maybeBusyHeartbeat();
-      if (Date.now() < SW.backoffUntil) {
-        await sleepGauss(2100, 450, 1200, 3500);
-        continue;
-      }
-      const browserId = await ensureBrowserId();
-      let res;
-      try {
-        const waitS = Math.max(8, Math.min(25, Math.round(sampleGauss(18, 4, 10, 24))));
-        res = await kbFetch(
-          `/ext/poll?browser_id=${encodeURIComponent(browserId)}&wait_s=${waitS}`
-        );
-      } catch (err) {
-        logWarn("poll failed", String(err?.message ?? err));
-        await sleepGauss(3200, 700, 1600, 5500);
-        continue;
-      }
-      if (res.status === 204) {
-        continue;
-      }
-      if (res.status === 429) {
-        const wait = sampleGauss(60_000, 12_000, 35_000, 95_000);
-        SW.backoffUntil = Date.now() + wait;
-        logWarn("poll rate-limited (429); backing off", Math.round(wait / 1000), "s");
-        continue;
-      }
-      if (!res.ok) {
-        logWarn("poll HTTP", res.status);
-        await sleepGauss(2100, 450, 1200, 3500);
-        continue;
-      }
-      const cmd = await res.json();
-      if (!cmd || !cmd.id) continue;
-      // Broker already claimed — always run (do not orphan even if we raced to capacity).
-      log("claimed command", cmd.kind, cmd.id?.slice?.(0, 8) || cmd.id);
-      // Serial query (nothing else claimed) keeps the reading gap. A second
-      // slot skips it — decided here, before either command awaits pacing.
-      const honorQueryGap = cmd.kind === CommandKind.QUERY && SW.inFlight.size === 0;
-      SW.inFlight.set(cmd.id, { tabId: null, honorQueryGap });
-      SW.lastBusyHeartbeatAt = Date.now();
-      // Tracked promise — do not serialize the entire poll loop on one await.
-      const runP = runRemoteCommand(cmd)
-        .catch((err) => {
-          logWarn(
-            "runRemoteCommand failed",
-            cmd.id?.slice?.(0, 8) || cmd.id,
-            String(err?.message ?? err)
-          );
-        })
-        .finally(async () => {
-          // Free the slot as soon as the command settles (cancel included).
-          // Leave cdpAborted set for this id so a late trusted-input turn
-          // cannot resume CDP after the slot is gone. New ids are unaffected.
-          SW.inFlight.delete(cmd.id);
-          await sleepGauss(600, 150, 300, 1200);
-        });
-      void runP;
+      const cmd = await pollOnce();
+      if (!cmd) continue;
+      claimAndLaunch(cmd);
       // Brief yield so a second slot can claim without spinning hot.
       await sleepGauss(180, 50, 80, 350);
     }
@@ -1774,6 +2304,10 @@ const pollLoop = async () => {
     setTimeout(() => pollLoop(), sampleGauss(2200, 500, 1200, 4000));
   }
 };
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  SW.forgetExtensionCreatedTab(tabId);
+});
 
 chrome.runtime.onInstalled.addListener(async () => {
   const state = await getState();
@@ -1802,120 +2336,145 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === HEARTBEAT_ALARM) registerOrHeartbeat();
 });
 
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  (async () => {
-    if (!msg || !msg.type) return;
-
-    switch (msg.type) {
-      case MsgType.TRUSTED_INPUT: {
-        const tabId = sender.tab?.id;
-        sendResponse(await handleTrustedInput(tabId, msg));
-        return;
+const stealFocusConsideringPeers = async (tab) => {
+  // Peer in-flight + window already focused → activate tab only (no thrash).
+  if (SW.inFlight.size > 1 && tab.windowId != null) {
+    try {
+      const win = await chrome.windows.get(tab.windowId);
+      if (win?.focused) {
+        const activated = await ensureTabActive(tab);
+        const brought = await cdpBringToFront(tab.id, SW.commandIdForTab(tab.id));
+        return brought
+          ? { ok: true, tab: activated, skippedPeer: true }
+          : {
+              ok: false,
+              tab: activated,
+              error: "Page.bringToFront failed",
+              skippedPeer: true,
+            };
       }
-      case MsgType.FOCUS_TAB: {
-        // Quiet (default): activate tab only (no OS window focus).
-        // stealOsFocus: true — window + tab; stalls / recovery only.
-        const tab = sender.tab;
-        if (!tab?.id) {
-          sendResponse({ ok: false, error: "no tab" });
-          return;
-        }
-        if (msg.stealOsFocus) {
-          // Peer in-flight + window already focused → activate tab only (no thrash).
-          if (SW.inFlight.size > 1 && tab.windowId != null) {
-            try {
-              const win = await chrome.windows.get(tab.windowId);
-              if (win?.focused) {
-                await ensureTabActive(tab);
-              } else {
-                await stealOsFocus(tab);
-              }
-            } catch {
-              await stealOsFocus(tab);
-            }
-          } else {
-            await stealOsFocus(tab);
-          }
-          sendResponse({ ok: true, stole: true });
-        } else {
-          await ensureTabActive(tab);
-          sendResponse({ ok: true, quiet: true });
-        }
-        return;
-      }
-
-      case MsgType.CLEAR_CAPTCHA_GATE:
-        // User opened the popup / acknowledged — allow queries again after /sorry.
-        await setState({
-          captchaNeedsUser: false,
-          captchaBlockedUntil: 0,
-          captchaStrikes: 0,
-        });
-        SW.backoffUntil = 0;
-        sendResponse({ ok: true });
-        return;
-
-      case MsgType.EXTRACT_RESULT: {
-        const state = await getState();
-        if (!state.autoSave && !msg.force) {
-          sendResponse({ ignored: true });
-          return;
-        }
-        sendResponse(await ingestTurns(msg));
-        return;
-      }
-
-      case MsgType.REMOTE_EVENT:
-        // handled via temporary listener during command; also accept orphaned
-        sendResponse({ ok: true });
-        return;
-
-      case MsgType.GET_STATE:
-        await reconcileDocs();
-        sendResponse(await getState());
-        return;
-
-      case MsgType.SET_SETTINGS: {
-        const patch = {};
-        if (typeof msg.kbUrl === "string") patch.kbUrl = msg.kbUrl;
-        if (typeof msg.autoSave === "boolean") patch.autoSave = msg.autoSave;
-        if (typeof msg.trustedInput === "boolean") patch.trustedInput = msg.trustedInput;
-        await setState(patch);
-        // Turning trusted input off: drop debugger sessions unless a command is mid-flight
-        // (TYPE/PASTE still need CDP; detaching mid-command breaks compose).
-        if (patch.trustedInput === false && !SW.isBusy()) {
-          for (const tabId of [...debuggerSessions]) {
-            await debuggerDetach(tabId);
-          }
-        }
-        sendResponse(await getState());
-        return;
-      }
-
-      case MsgType.PUSH_ACTIVE_TAB: {
-        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        if (!tab?.id || !tab.url?.includes("gemini.google.com/app")) {
-          sendResponse({ ok: false, error: "Open a gemini.google.com/app tab" });
-          return;
-        }
-        try {
-          await chrome.tabs.sendMessage(tab.id, { type: MsgType.PUSH_NOW });
-          sendResponse({ ok: true });
-        } catch (e) {
-          sendResponse({ ok: false, error: String(e) });
-        }
-        return;
-      }
-
-      case MsgType.RUN_SWEEP:
-        weeklySweep();
-        sendResponse({ ok: true });
-        return;
-
-      default:
-        return;
+      return await stealOsFocus(tab);
+    } catch {
+      return await stealOsFocus(tab);
     }
-  })();
+  }
+  return await stealOsFocus(tab);
+};
+
+const handleTrustedInputMsg = async (msg, sender, sendResponse) => {
+  const tabId = sender.tab?.id;
+  sendResponse(await handleTrustedInput(tabId, msg));
+};
+
+const handleFocusTabMsg = async (msg, sender, sendResponse) => {
+  // Quiet (default): activate tab only (no OS window focus).
+  // stealOsFocus: true — window + tab; stalls / recovery only.
+  const tab = sender.tab;
+  if (!tab?.id) {
+    sendResponse({ ok: false, error: "no tab" });
+    return;
+  }
+  if (msg.stealOsFocus) {
+    const steal = await stealFocusConsideringPeers(tab);
+    sendResponse({
+      ok: !!steal?.ok,
+      stole: !!steal?.ok,
+      error: steal?.ok ? undefined : steal?.error || "steal failed",
+    });
+  } else {
+    await ensureTabActive(tab);
+    sendResponse({ ok: true, quiet: true, stole: false });
+  }
+};
+
+const handleClearCaptchaGateMsg = async (_msg, _sender, sendResponse) => {
+  // User opened the popup / acknowledged — allow queries again after /sorry.
+  await setState({
+    captchaNeedsUser: false,
+    captchaBlockedUntil: 0,
+    captchaStrikes: 0,
+  });
+  SW.backoffUntil = 0;
+  sendResponse({ ok: true });
+};
+
+const handleExtractResultMsg = async (msg, _sender, sendResponse) => {
+  const state = await getState();
+  if (!state.autoSave && !msg.force) {
+    sendResponse({ ignored: true });
+    return;
+  }
+  sendResponse(await ingestTurns(msg));
+};
+
+const handleRemoteEventMsg = (_msg, _sender, sendResponse) => {
+  // handled via temporary listener during command; also accept orphaned
+  sendResponse({ ok: true });
+};
+
+const handleGetStateMsg = async (_msg, _sender, sendResponse) => {
+  await reconcileDocs();
+  sendResponse(await getState());
+};
+
+const dropDebuggerSessionsIfIdle = async () => {
+  // Turning trusted input off: drop debugger sessions unless a command is mid-flight
+  // (TYPE/PASTE still need CDP; detaching mid-command breaks compose).
+  if (SW.isBusy()) return;
+  for (const tabId of [...debuggerSessions]) {
+    await debuggerDetach(tabId);
+  }
+};
+
+const handleSetSettingsMsg = async (msg, _sender, sendResponse) => {
+  const patch = {};
+  if (typeof msg.kbUrl === "string") patch.kbUrl = msg.kbUrl;
+  if (typeof msg.autoSave === "boolean") patch.autoSave = msg.autoSave;
+  if (typeof msg.trustedInput === "boolean") patch.trustedInput = msg.trustedInput;
+  await setState(patch);
+  if (patch.trustedInput === false) await dropDebuggerSessionsIfIdle();
+  sendResponse(await getState());
+};
+
+const handlePushActiveTabMsg = async (_msg, _sender, sendResponse) => {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.id || !tab.url?.includes("gemini.google.com/app")) {
+    sendResponse({ ok: false, error: "Open a gemini.google.com/app tab" });
+    return;
+  }
+  try {
+    await chrome.tabs.sendMessage(tab.id, { type: MsgType.PUSH_NOW });
+    sendResponse({ ok: true });
+  } catch (e) {
+    sendResponse({ ok: false, error: String(e) });
+  }
+};
+
+const handleRunSweepMsg = (_msg, _sender, sendResponse) => {
+  weeklySweep();
+  sendResponse({ ok: true });
+};
+
+const SW_MSG_HANDLERS = {
+  [MsgType.TRUSTED_INPUT]: handleTrustedInputMsg,
+  [MsgType.FOCUS_TAB]: handleFocusTabMsg,
+  [MsgType.CLEAR_CAPTCHA_GATE]: handleClearCaptchaGateMsg,
+  [MsgType.EXTRACT_RESULT]: handleExtractResultMsg,
+  [MsgType.REMOTE_EVENT]: handleRemoteEventMsg,
+  [MsgType.GET_STATE]: handleGetStateMsg,
+  [MsgType.SET_SETTINGS]: handleSetSettingsMsg,
+  [MsgType.PUSH_ACTIVE_TAB]: handlePushActiveTabMsg,
+  [MsgType.RUN_SWEEP]: handleRunSweepMsg,
+};
+
+const handleSwMessage = async (msg, sender, sendResponse) => {
+  if (!msg || !msg.type) return;
+  const handler = SW_MSG_HANDLERS[msg.type];
+  if (handler) await handler(msg, sender, sendResponse);
+};
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  handleSwMessage(msg, sender, sendResponse);
   return true;
 });
 

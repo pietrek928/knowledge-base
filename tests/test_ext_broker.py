@@ -54,6 +54,116 @@ async def test_broker_register_poll_events():
 
 
 @pytest.mark.asyncio
+async def test_broker_wait_timeout_merges_last_delta():
+    broker = ExtBroker()
+    await broker.register("b1")
+    cmd = await broker.enqueue("query", {"text": "hello", "timeout_s": 10})
+    polled = await broker.poll("b1", wait_s=1)
+    assert polled is not None
+    await broker.post_event(cmd["id"], type="running", payload={})
+    await broker.post_event(
+        cmd["id"],
+        type="delta",
+        payload={
+            "composing": True,
+            "compose_phase": "after_type",
+            "submit_phase": "enter",
+            "debug_reason": "submit_timeout",
+            "fail_diag": {"submit_phase": "enter", "composer_preview": "hello"},
+        },
+    )
+    stored = broker._commands[cmd["id"]]
+    stored.started_at = broker._now() - stored.timeout_s - 1
+    waited = await broker.wait(cmd["id"], timeout_s=2)
+    assert waited["status"] == "timeout"
+    assert waited["error"] == "command timed out"
+    result = waited["result"]
+    assert result["error"] == "command timed out"
+    assert result["fail_diag"]["submit_phase"] == "enter"
+    assert result["submit_phase"] == "enter"
+    assert result["compose_phase"] == "after_type"
+    assert result["debug_reason"] == "submit_timeout"
+    assert result["last_delta"]["submit_phase"] == "enter"
+
+
+@pytest.mark.asyncio
+async def test_broker_wait_keeps_extension_timeout_payload():
+    broker = ExtBroker()
+    await broker.register("b1")
+    cmd = await broker.enqueue("query", {"text": "hello", "timeout_s": 10})
+    await broker.poll("b1", wait_s=1)
+    await broker.post_event(cmd["id"], type="running", payload={})
+    await broker.post_event(
+        cmd["id"],
+        type="timeout",
+        payload={
+            "error": "submit timed out",
+            "fail_diag": {"submit_phase": "send_click"},
+            "debug_reason": "cdp_timeout",
+        },
+    )
+    stored = broker._commands[cmd["id"]]
+    stored.started_at = broker._now() - stored.timeout_s - 1
+    waited = await broker.wait(cmd["id"], timeout_s=2)
+    assert waited["status"] == "timeout"
+    assert waited["result"]["error"] == "submit timed out"
+    assert waited["result"]["fail_diag"]["submit_phase"] == "send_click"
+    assert waited["result"]["debug_reason"] == "cdp_timeout"
+
+
+@pytest.mark.asyncio
+async def test_broker_reaper_timeout_merges_fail_diag():
+    broker = ExtBroker()
+    await broker.register("b1")
+    cmd = await broker.enqueue("query", {"text": "hello", "timeout_s": 10})
+    await broker.poll("b1", wait_s=1)
+    await broker.post_event(cmd["id"], type="running", payload={})
+    await broker.post_event(
+        cmd["id"],
+        type="delta",
+        payload={"fail_diag": {"compose_phase": "after_type"}, "compose_phase": "after_type"},
+    )
+    stored = broker._commands[cmd["id"]]
+    stored.started_at = broker._now() - stored.timeout_s - 1
+    broker.live_browsers()
+    public = broker.get(cmd["id"])
+    assert public is not None
+    assert public["status"] == "timeout"
+    assert public["result"]["error"] == "command timed out"
+    assert public["result"]["fail_diag"]["compose_phase"] == "after_type"
+
+
+@pytest.mark.asyncio
+async def test_broker_late_timeout_merges_fail_diag_without_reopening():
+    broker = ExtBroker()
+    await broker.register("b1")
+    cmd = await broker.enqueue("query", {"text": "hello", "timeout_s": 10})
+    await broker.poll("b1", wait_s=1)
+    await broker.post_event(cmd["id"], type="running", payload={})
+    stored = broker._commands[cmd["id"]]
+    stored.started_at = broker._now() - stored.timeout_s - 1
+    waited = await broker.wait(cmd["id"], timeout_s=2)
+    assert waited["status"] == "timeout"
+    assert "fail_diag" not in (waited.get("result") or {})
+    late = await broker.post_event(
+        cmd["id"],
+        type="timeout",
+        payload={
+            "error": "content command timed out after 10s (hard cap)",
+            "fail_diag": {"submit_phase": "enter_poll", "composer_chars": 5},
+            "composer_text": "hello",
+        },
+    )
+    assert late.get("ignored") is True
+    public = broker.get(cmd["id"])
+    assert public is not None
+    assert public["status"] == "timeout"
+    assert public["result"]["fail_diag"]["submit_phase"] == "enter_poll"
+    assert public["result"]["composer_text"] == "hello"
+    assert public["error"] == "command timed out"
+
+
+@pytest.mark.asyncio
 async def test_broker_cancel_clears_busy():
     broker = ExtBroker()
     await broker.register("b1", account="a@x.com")

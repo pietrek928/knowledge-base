@@ -183,47 +183,220 @@ def _enqueue(client: httpx.Client, kind: CommandKind | str, params: dict[str, An
     return r.json()
 
 
-def _spill_debug_html_in_dict(d: dict[str, Any], command_id: str) -> dict[str, Any]:
-    """Write large debug_html under ~/.kb-gemini/reports/_debug/; keep metadata in JSON."""
-    if not isinstance(d, dict):
-        return d
-    html = d.get("debug_html")
-    if not isinstance(html, str) or not html:
-        return d
+# Scratch for CLI-spilled fail evidence. Agents copy into reports/<UTC>-<slug>/.
+# Package lives at src/knowledge_base/remote_cli.py; repo root is parents[2].
+_BUILD_META_SRC = (
+    Path(__file__).resolve().parents[2]
+    / "extension"
+    / "gemini-kb"
+    / "dist"
+    / "build-meta.json"
+)
+_FAIL_EVENT_TYPES = frozenset({"error", "timeout", "cancelled"})
+_HARVEST_KEYS = (
+    "debug_html",
+    "debug_reason",
+    "debug_html_length",
+    "debug_url",
+    "debug_title",
+    "debug_menu",
+    "composer_text",
+    "fail_diag",
+    "submit_phase",
+    "compose_phase",
+)
+
+
+def _reports_debug_dir() -> Path:
+    """Return ~/.kb-gemini/reports/_debug/, creating it if needed."""
     debug_dir = Path.home() / ".kb-gemini" / "reports" / "_debug"
     debug_dir.mkdir(parents=True, exist_ok=True)
-    path = debug_dir / f"kb-debug-{command_id}.html"
-    path.write_text(html, encoding="utf-8")
+    return debug_dir
+
+
+def _payload_has_spill_fields(d: dict[str, Any]) -> bool:
+    html = d.get("debug_html")
+    composer = d.get("composer_text")
+    fail_diag = d.get("fail_diag")
+    if isinstance(html, str) and html:
+        return True
+    if isinstance(composer, str) and composer:
+        return True
+    if isinstance(fail_diag, dict) and fail_diag:
+        return True
+    preview = fail_diag.get("composer_preview") if isinstance(fail_diag, dict) else None
+    return isinstance(preview, str) and bool(preview)
+
+
+def _spill_debug_html_in_dict(
+    d: dict[str, Any],
+    command_id: str,
+    *,
+    evidence_pack: bool = False,
+) -> dict[str, Any]:
+    """Write large fail artifacts under ~/.kb-gemini/reports/_debug/; keep paths in JSON."""
+    if not isinstance(d, dict):
+        return d
     out = dict(d)
-    del out["debug_html"]
-    out["debug_html_path"] = str(path)
-    out["debug_html_chars"] = len(html)
+    debug_dir: Path | None = None
+
+    html = out.get("debug_html")
+    if isinstance(html, str) and html:
+        debug_dir = _reports_debug_dir()
+        path = debug_dir / f"kb-debug-{command_id}.html"
+        path.write_text(html, encoding="utf-8")
+        del out["debug_html"]
+        out["debug_html_path"] = str(path)
+        out["debug_html_chars"] = len(html)
+
+    if evidence_pack:
+        composer = out.get("composer_text")
+        if not (isinstance(composer, str) and composer):
+            fail_diag = out.get("fail_diag")
+            if isinstance(fail_diag, dict):
+                preview = fail_diag.get("composer_preview")
+                if isinstance(preview, str) and preview:
+                    composer = preview
+        if isinstance(composer, str) and composer:
+            try:
+                if debug_dir is None:
+                    debug_dir = _reports_debug_dir()
+                cpath = debug_dir / f"kb-composer-{command_id}.txt"
+                cpath.write_text(composer, encoding="utf-8")
+                out["composer_txt_path"] = str(cpath)
+                # Keep stdout JSON small; fail_diag.composer_preview is enough.
+                out.pop("composer_text", None)
+            except OSError:
+                pass
+
+        fail_diag = out.get("fail_diag")
+        if isinstance(fail_diag, dict) and fail_diag:
+            try:
+                if debug_dir is None:
+                    debug_dir = _reports_debug_dir()
+                fpath = debug_dir / f"kb-fail-diag-{command_id}.json"
+                fpath.write_text(
+                    json.dumps(fail_diag, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+                out["fail_diag_path"] = str(fpath)
+            except (OSError, TypeError, ValueError):
+                pass
+
     return out
 
 
-def _apply_debug_spill(cmd: dict[str, Any]) -> dict[str, Any]:
-    """Deep-copy command blob; spill debug_html under result."""
+def _harvest_fail_fields_from_events(cmd: dict[str, Any]) -> None:
+    """Copy diagnosis fields from events onto result when the terminal payload is thin."""
+    result = cmd.get("result")
+    if not isinstance(result, dict):
+        result = {}
+        cmd["result"] = result
+    last_delta: dict[str, Any] | None = None
+    for ev in reversed(cmd.get("events") or []):
+        if not isinstance(ev, dict):
+            continue
+        payload = ev.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if last_delta is None and ev.get("type") == EventType.DELTA:
+            last_delta = payload
+        for key in _HARVEST_KEYS:
+            if result.get(key) in (None, "", {}) and payload.get(key) not in (None, ""):
+                result[key] = payload[key]
+    if last_delta is not None and "last_delta" not in result:
+        result["last_delta"] = {
+            k: v
+            for k, v in last_delta.items()
+            if k not in ("debug_html", "composer_text")
+        }
+
+
+def _snapshot_browsers(client: httpx.Client | None, command_id: str) -> str | None:
+    """Best-effort GET /ext/browsers snapshot into reports/_debug/."""
+    if client is None:
+        return None
+    try:
+        r = client.get("/ext/browsers")
+        r.raise_for_status()
+        body = r.json()
+        debug_dir = _reports_debug_dir()
+        path = debug_dir / f"kb-browsers-{command_id}.json"
+        path.write_text(
+            json.dumps(body, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        return str(path)
+    except Exception:
+        return None
+
+
+def _copy_build_meta(command_id: str) -> str | None:
+    """Best-effort copy of extension dist/build-meta.json into reports/_debug/."""
+    try:
+        src = _BUILD_META_SRC
+        if not src.is_file():
+            return None
+        debug_dir = _reports_debug_dir()
+        path = debug_dir / f"kb-build-meta-{command_id}.json"
+        shutil.copy2(src, path)
+        return str(path)
+    except OSError:
+        return None
+
+
+def _apply_debug_spill(
+    cmd: dict[str, Any],
+    *,
+    client: httpx.Client | None = None,
+    evidence_pack: bool = False,
+) -> dict[str, Any]:
+    """Deep-copy command blob; spill debug_html (and query-fail evidence) under result."""
     command_id = str(cmd.get("id") or "unknown")
     out = json.loads(json.dumps(cmd, ensure_ascii=False))
+    if evidence_pack:
+        _harvest_fail_fields_from_events(out)
     result = out.get("result")
     if isinstance(result, dict):
-        out["result"] = _spill_debug_html_in_dict(result, command_id)
+        out["result"] = _spill_debug_html_in_dict(
+            result, command_id, evidence_pack=evidence_pack
+        )
+        result = out["result"]
+    else:
+        result = {}
+        out["result"] = result
+    if evidence_pack:
+        browsers_path = _snapshot_browsers(client, command_id)
+        if browsers_path:
+            result["browsers_json_path"] = browsers_path
+        build_path = _copy_build_meta(command_id)
+        if build_path:
+            result["build_meta_path"] = build_path
     return out
 
 
 def _echo_json(obj: Any, *, command_id: str | None = None) -> None:
-    """Print one JSON line; spill debug_html from event payloads to reports/_debug."""
+    """Print one JSON line; spill debug_html / fail evidence from event payloads."""
     try:
         to_print = obj
         if (
             command_id
             and isinstance(obj, dict)
             and isinstance(obj.get("payload"), dict)
-            and isinstance(obj["payload"].get("debug_html"), str)
         ):
-            spilled = dict(obj)
-            spilled["payload"] = _spill_debug_html_in_dict(obj["payload"], command_id)
-            to_print = spilled
+            payload = obj["payload"]
+            ev_type = str(obj.get("type") or "")
+            fail_event = ev_type in _FAIL_EVENT_TYPES
+            html = payload.get("debug_html")
+            should_spill = (isinstance(html, str) and html) or (
+                fail_event and _payload_has_spill_fields(payload)
+            )
+            if should_spill:
+                spilled = dict(obj)
+                spilled["payload"] = _spill_debug_html_in_dict(
+                    payload, command_id, evidence_pack=fail_event
+                )
+                to_print = spilled
         click.echo(json.dumps(to_print, ensure_ascii=False))
     except BrokenPipeError:
         return
@@ -232,11 +405,59 @@ def _echo_json(obj: Any, *, command_id: str | None = None) -> None:
             return
         raise
 
+
 def _cancel(client: httpx.Client, command_id: str) -> None:
     try:
         client.post(f"/ext/commands/{command_id}/cancel")
     except Exception:
         pass
+
+
+def _result_has_fail_diag(cmd: dict[str, Any] | None) -> bool:
+    if not isinstance(cmd, dict):
+        return False
+    result = cmd.get("result")
+    if isinstance(result, dict) and isinstance(result.get("fail_diag"), dict) and result["fail_diag"]:
+        return True
+    for ev in reversed(cmd.get("events") or []):
+        if not isinstance(ev, dict):
+            continue
+        payload = ev.get("payload")
+        if isinstance(payload, dict) and isinstance(payload.get("fail_diag"), dict) and payload["fail_diag"]:
+            return True
+    return False
+
+
+def _await_late_fail_diag(
+    client: httpx.Client, command_id: str, last: dict[str, Any]
+) -> dict[str, Any]:
+    """After a wall-clock timeout, give the extension a short window to attach fail_diag."""
+    if last.get("status") not in _FAIL_STATUSES:
+        return last
+    if _result_has_fail_diag(last):
+        return last
+    # Timeout salvage can take ~25s plus evidence capture; error/cancel stay short.
+    status = last.get("status")
+    if status == CommandStatus.TIMEOUT:
+        wait_s = 30.0
+    elif status == CommandStatus.CANCELLED:
+        wait_s = 15.0
+    else:
+        wait_s = 6.0
+    deadline = time.monotonic() + wait_s
+    latest = last
+    while time.monotonic() < deadline:
+        _gauss_sleep(0.35, 0.08, 0.15, 0.6)
+        try:
+            r = client.get(f"/ext/commands/{command_id}")
+        except Exception:
+            break
+        if not r.is_success:
+            break
+        latest = r.json()
+        if _result_has_fail_diag(latest):
+            return latest
+    return latest
 
 
 def _wait_stream(
@@ -266,17 +487,21 @@ def _wait_stream(
                 if r.is_success:
                     last = r.json()
                     if last.get("status") in TERMINAL:
-                        return last
+                        return _await_late_fail_diag(client, command_id, last)
                 _cancel(client, command_id)
                 r2 = client.get(f"/ext/commands/{command_id}")
                 if r2.is_success:
-                    return r2.json()
-                return {
-                    "id": command_id,
-                    "status": CommandStatus.CANCELLED,
-                    "error": "cancelled by client",
-                    "result": {"error": "cancelled by client", "cancelled": True},
-                }
+                    return _await_late_fail_diag(client, command_id, r2.json())
+                return _await_late_fail_diag(
+                    client,
+                    command_id,
+                    {
+                        "id": command_id,
+                        "status": CommandStatus.CANCELLED,
+                        "error": "cancelled by client",
+                        "result": {"error": "cancelled by client", "cancelled": True},
+                    },
+                )
 
             r = client.get(f"/ext/commands/{command_id}/wait", params={"timeout_s": 30})
             if r.status_code == 404:
@@ -292,7 +517,7 @@ def _wait_stream(
                         _echo_json(ev, command_id=command_id)
             status = last.get("status")
             if status in TERMINAL:
-                return last
+                return _await_late_fail_diag(client, command_id, last)
             _gauss_sleep(0.22, 0.06, 0.08, 0.45)
     finally:
         signal.signal(signal.SIGINT, prev_int)
@@ -417,9 +642,15 @@ def query_cmd(
     with _client(ctx.obj["url"]) as client:
         cmd = _enqueue(client, CommandKind.QUERY, params)
         result = _wait_stream(client, cmd["id"], print_events=not final_json)
-    result = _apply_debug_spill(result)
+        fail = result.get("status") in _FAIL_STATUSES
+        result = _apply_debug_spill(
+            result,
+            client=client if fail else None,
+            evidence_pack=fail,
+        )
     status = result.get("status")
     # Always print terminal blob for --final-json, or on --debug failure (path to HTML).
+    # Query fail + --final-json includes fail_diag and spill path keys.
     if final_json or (debug and status in _FAIL_STATUSES):
         click.echo(json.dumps(result, indent=2, ensure_ascii=False))
     if status in _FAIL_STATUSES:

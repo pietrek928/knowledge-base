@@ -246,98 +246,105 @@ const expandShowMoreNearImages = (root) => {
   }
 };
 
+const pushEnrichImgMd = (bag, img) => {
+  if (!img) return;
+  const alt = (img.getAttribute("alt") || "image").replace(/\s+/g, " ").trim();
+  const src = img.getAttribute("src") || img.getAttribute("data-src") || "";
+  if (src && isImgSrc(src)) {
+    const key = `img:${src}`;
+    if (bag.seenImg.has(key)) return;
+    bag.seenImg.add(key);
+    bag.parts.push(`![${alt}](${src})`);
+  } else if (alt && !/^(image|img)$/i.test(alt)) {
+    bag.parts.push(`[image: ${alt}]`);
+  } else {
+    bag.parts.push("[image]");
+  }
+};
+
+const pushEnrichInlineSvg = (bag, el) => {
+  if (!el) return;
+  const alt = (
+    el.getAttribute("aria-label") ||
+    el.getAttribute("title") ||
+    "svg"
+  )
+    .replace(/\s+/g, " ")
+    .trim();
+  const markup = String(el.outerHTML || "").trim();
+  if (!markup) {
+    bag.parts.push(`[image: ${alt}]`);
+    return;
+  }
+  const key = `svg:${markup.slice(0, 240)}`;
+  if (bag.seenImg.has(key)) return;
+  bag.seenImg.add(key);
+  // data URL so ingest/markdown keep a real image reference (includes SVG).
+  const dataUrl = `data:image/svg+xml;utf8,${encodeURIComponent(markup)}`;
+  bag.parts.push(`![${alt}](${dataUrl})`);
+};
+
+const walkEnrichStructured = (bag, node) => {
+  if (!node || node.nodeType !== 1) return;
+  const tag = node.tagName.toLowerCase();
+  if (tag === "table") {
+    const md = tableToMarkdown(node);
+    if (md) bag.parts.push(md);
+    return; // don't descend into cells again
+  }
+  if (tag === "pre") {
+    const code = (node.innerText || "").replace(/\n+$/, "");
+    if (code) {
+      const lang =
+        (node.querySelector("code")?.className || "").match(/language-([\w+-]+)/i)?.[1] ||
+        (node.className || "").match(/language-([\w+-]+)/i)?.[1] ||
+        "";
+      bag.parts.push(lang ? `\`\`\`${lang}\n${code}\n\`\`\`` : `\`\`\`\n${code}\n\`\`\``);
+    }
+    return;
+  }
+  if (tag === "img") {
+    pushEnrichImgMd(bag, node);
+    return;
+  }
+  if (tag === "svg") {
+    pushEnrichInlineSvg(bag, node);
+    return;
+  }
+  // Generated-image / attachment containers: emit every img/svg inside, then stop.
+  if (
+    /image|generated|media|attachment|uploaded/i.test(node.getAttribute("data-test-id") || "") ||
+    /image|generated|media|attachment|uploaded/i.test(node.className || "")
+  ) {
+    const imgs = collectImgEls(node);
+    const svgs = [...(node.querySelectorAll?.("svg") || [])];
+    if (imgs.length || svgs.length) {
+      for (const img of imgs) pushEnrichImgMd(bag, img);
+      for (const svg of svgs) pushEnrichInlineSvg(bag, svg);
+      return;
+    }
+  }
+  for (const child of node.children || []) walkEnrichStructured(bag, child);
+};
+
+const dedupPreserveOrder = (parts) => {
+  const seen = new Set();
+  const out = [];
+  for (const p of parts) {
+    if (seen.has(p)) continue;
+    seen.add(p);
+    out.push(p);
+  }
+  return out;
+};
+
 const enrichStructuredContent = (root) => {
   // Build LLM-friendly text for code / tables / images that innerText alone mangles.
   // Emit every <img> (including SVG src) and inline <svg>; do not collapse to largest.
-  const parts = [];
-  const seenImg = new Set();
-  const pushImgMd = (img) => {
-    if (!img) return;
-    const alt = (img.getAttribute("alt") || "image").replace(/\s+/g, " ").trim();
-    const src = img.getAttribute("src") || img.getAttribute("data-src") || "";
-    if (src && isImgSrc(src)) {
-      const key = `img:${src}`;
-      if (seenImg.has(key)) return;
-      seenImg.add(key);
-      parts.push(`![${alt}](${src})`);
-    } else if (alt && !/^(image|img)$/i.test(alt)) {
-      parts.push(`[image: ${alt}]`);
-    } else {
-      parts.push("[image]");
-    }
-  };
-  const pushInlineSvg = (el) => {
-    if (!el) return;
-    const alt = (
-      el.getAttribute("aria-label") ||
-      el.getAttribute("title") ||
-      "svg"
-    )
-      .replace(/\s+/g, " ")
-      .trim();
-    const markup = String(el.outerHTML || "").trim();
-    if (!markup) {
-      parts.push(`[image: ${alt}]`);
-      return;
-    }
-    const key = `svg:${markup.slice(0, 240)}`;
-    if (seenImg.has(key)) return;
-    seenImg.add(key);
-    // data URL so ingest/markdown keep a real image reference (includes SVG).
-    const dataUrl = `data:image/svg+xml;utf8,${encodeURIComponent(markup)}`;
-    parts.push(`![${alt}](${dataUrl})`);
-  };
-  const walk = (node) => {
-    if (!node || node.nodeType !== 1) return;
-    const tag = node.tagName.toLowerCase();
-    if (tag === "table") {
-      const md = tableToMarkdown(node);
-      if (md) parts.push(md);
-      return; // don't descend into cells again
-    }
-    if (tag === "pre") {
-      const code = (node.innerText || "").replace(/\n+$/, "");
-      if (code) {
-        const lang =
-          (node.querySelector("code")?.className || "").match(/language-([\w+-]+)/i)?.[1] ||
-          (node.className || "").match(/language-([\w+-]+)/i)?.[1] ||
-          "";
-        parts.push(lang ? `\`\`\`${lang}\n${code}\n\`\`\`` : `\`\`\`\n${code}\n\`\`\``);
-      }
-      return;
-    }
-    if (tag === "img") {
-      pushImgMd(node);
-      return;
-    }
-    if (tag === "svg") {
-      pushInlineSvg(node);
-      return;
-    }
-    // Generated-image / attachment containers: emit every img/svg inside, then stop.
-    if (
-      /image|generated|media|attachment|uploaded/i.test(node.getAttribute("data-test-id") || "") ||
-      /image|generated|media|attachment|uploaded/i.test(node.className || "")
-    ) {
-      const imgs = collectImgEls(node);
-      const svgs = [...(node.querySelectorAll?.("svg") || [])];
-      if (imgs.length || svgs.length) {
-        for (const img of imgs) pushImgMd(img);
-        for (const svg of svgs) pushInlineSvg(svg);
-        return;
-      }
-    }
-    for (const child of node.children || []) walk(child);
-  };
+  const bag = { parts: [], seenImg: new Set() };
   expandShowMoreNearImages(root);
-  walk(root);
-  // Dedup while preserving order
-  const seen = new Set();
-  return parts.filter((p) => {
-    if (seen.has(p)) return false;
-    seen.add(p);
-    return true;
-  });
+  walkEnrichStructured(bag, root);
+  return dedupPreserveOrder(bag.parts);
 };
 
 /** Merge structured enrich bits into plain turn text (images always for user+model). */
@@ -414,26 +421,27 @@ const textFromTurnEl = (el, role) => {
 
 const MD_IMAGE_RE = /!\[([^\]]*)\]\(([^)\s]+)\)/g;
 
-/** Extract markdown + DOM images from turns for the query result payload (all imgs + SVG). */
-const collectTurnImages = (turns) => {
-  const out = [];
-  const seen = new Set();
-  const push = (role, url, alt, turn_index) => {
-    if (!url || !isImgSrc(url)) return;
-    const key = `${turn_index}|${role}|${url}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    out.push({ role, url, alt: alt || "", turn_index });
-  };
+const pushCollectedTurnImage = (bag, role, url, alt, turn_index) => {
+  if (!url || !isImgSrc(url)) return;
+  const key = `${turn_index}|${role}|${url}`;
+  if (bag.seen.has(key)) return;
+  bag.seen.add(key);
+  bag.out.push({ role, url, alt: alt || "", turn_index });
+};
+
+const collectMarkdownTurnImages = (turns, bag) => {
   (turns || []).forEach((t, turn_index) => {
     const role = t.role || "gemini";
     const text = String(t.text || "");
     MD_IMAGE_RE.lastIndex = 0;
     let m;
     while ((m = MD_IMAGE_RE.exec(text))) {
-      push(role, m[2], m[1], turn_index);
+      pushCollectedTurnImage(bag, role, m[2], m[1], turn_index);
     }
   });
+};
+
+const collectDomTurnImages = (bag) => {
   // DOM fallback: every img + inline svg on the turn card.
   const nodes = document.querySelectorAll("user-query, model-response");
   nodes.forEach((el, turn_index) => {
@@ -442,7 +450,7 @@ const collectTurnImages = (turns) => {
     for (const img of collectImgEls(el)) {
       const url = img.getAttribute("src") || img.getAttribute("data-src") || "";
       const alt = (img.getAttribute("alt") || "").replace(/\s+/g, " ").trim();
-      push(role, url, alt, turn_index);
+      pushCollectedTurnImage(bag, role, url, alt, turn_index);
     }
     for (const svg of el.querySelectorAll("svg")) {
       const alt = (
@@ -454,10 +462,23 @@ const collectTurnImages = (turns) => {
         .trim();
       const markup = String(svg.outerHTML || "").trim();
       if (!markup) continue;
-      push(role, `data:image/svg+xml;utf8,${encodeURIComponent(markup)}`, alt, turn_index);
+      pushCollectedTurnImage(
+        bag,
+        role,
+        `data:image/svg+xml;utf8,${encodeURIComponent(markup)}`,
+        alt,
+        turn_index
+      );
     }
   });
-  return out;
+};
+
+/** Extract markdown + DOM images from turns for the query result payload (all imgs + SVG). */
+const collectTurnImages = (turns) => {
+  const bag = { out: [], seen: new Set() };
+  collectMarkdownTurnImages(turns, bag);
+  collectDomTurnImages(bag);
+  return bag.out;
 };
 
 const walkCollectTurns = (node, out, seen) => {
@@ -522,60 +543,52 @@ const walkCollectTurns = (node, out, seen) => {
   }
 };
 
+const walkContinuationToken = (n, depth, tokens) => {
+  if (depth > 12) return;
+  if (typeof n === "string") {
+    if (
+      (n.length > 80 && /[A-Za-z0-9+/=]{40,}/.test(n) && n.includes("==")) ||
+      n.length > 120
+    ) {
+      if (/^[A-Za-z0-9+/=\-_]+$/.test(n.replace(/\\u003d/g, "="))) {
+        tokens.push(n.replace(/\\u003d/g, "="));
+      }
+    }
+    return;
+  }
+  if (Array.isArray(n)) {
+    for (const c of n) walkContinuationToken(c, depth + 1, tokens);
+  }
+};
+
 const extractContinuationToken = (parsedInner) => {
   // Walk for long base64-ish strings near the end of the payload
   const tokens = [];
-  const walk = (n, depth) => {
-    if (depth > 12) return;
-    if (typeof n === "string") {
-      if (
-        (n.length > 80 && /[A-Za-z0-9+/=]{40,}/.test(n) && n.includes("==")) ||
-        n.length > 120
-      ) {
-        if (/^[A-Za-z0-9+/=\-_]+$/.test(n.replace(/\\u003d/g, "="))) {
-          tokens.push(n.replace(/\\u003d/g, "="));
-        }
-      }
-      return;
-    }
-    if (Array.isArray(n)) {
-      for (const c of n) walk(c, depth + 1);
-    }
-  }
-  walk(parsedInner, 0);
+  walkContinuationToken(parsedInner, 0, tokens);
   return tokens.length ? tokens[tokens.length - 1] : null;
 };
 
-const parseBatchexecute = (text) => {
-  let body = text;
-  if (body.startsWith(")]}'")) {
-    body = body.replace(/^\)\]\}'\s*/, "");
-  }
-  const turns = [];
-  const seen = new Set();
-  let nextCursor = null;
-
-  // Must be declared before the parse loop (const is not hoisted).
-  const handleChunk = (chunk) => {
-    if (!Array.isArray(chunk)) return;
-    for (const row of chunk) {
-      if (!Array.isArray(row)) continue;
-      if (row[0] === "wrb.fr" && row[1] === "hNvQHb") {
-        let inner = row[2];
-        if (typeof inner === "string") {
-          try {
-            inner = JSON.parse(inner);
-          } catch {
-            continue;
-          }
+const handleBatchexecuteChunk = (chunk, turns, seen, cursorBag) => {
+  if (!Array.isArray(chunk)) return;
+  for (const row of chunk) {
+    if (!Array.isArray(row)) continue;
+    if (row[0] === "wrb.fr" && row[1] === "hNvQHb") {
+      let inner = row[2];
+      if (typeof inner === "string") {
+        try {
+          inner = JSON.parse(inner);
+        } catch {
+          continue;
         }
-        walkCollectTurns(inner, turns, seen);
-        const tok = extractContinuationToken(inner);
-        if (tok) nextCursor = tok;
       }
+      walkCollectTurns(inner, turns, seen);
+      const tok = extractContinuationToken(inner);
+      if (tok) cursorBag.nextCursor = tok;
     }
-  };
+  }
+};
 
+const parseBatchexecuteLines = (body, turns, seen, cursorBag) => {
   // Length-delimited chunks: optional <len>\n<json>
   const lines = body.split("\n");
   for (let i = 0; i < lines.length; i++) {
@@ -589,7 +602,7 @@ const parseBatchexecute = (text) => {
         jsonStr += (jsonStr ? "\n" : "") + lines[j];
         try {
           const chunk = JSON.parse(jsonStr);
-          handleChunk(chunk);
+          handleBatchexecuteChunk(chunk, turns, seen, cursorBag);
           i = j;
           break;
         } catch {
@@ -599,12 +612,14 @@ const parseBatchexecute = (text) => {
       continue;
     }
     try {
-      handleChunk(JSON.parse(line));
+      handleBatchexecuteChunk(JSON.parse(line), turns, seen, cursorBag);
     } catch {
       /* ignore */
     }
   }
+};
 
+const reverseTurnPairs = (turns) => {
   // API page is typically newest-first; reverse turn *pairs* so user/gemini order stays intact.
   const paired = [];
   for (let i = 0; i < turns.length; ) {
@@ -624,7 +639,19 @@ const parseBatchexecute = (text) => {
     }
   }
   paired.reverse();
-  return { turns: paired.flat(), nextCursor };
+  return paired.flat();
+};
+
+const parseBatchexecute = (text) => {
+  let body = text;
+  if (body.startsWith(")]}'")) {
+    body = body.replace(/^\)\]\}'\s*/, "");
+  }
+  const turns = [];
+  const seen = new Set();
+  const cursorBag = { nextCursor: null };
+  parseBatchexecuteLines(body, turns, seen, cursorBag);
+  return { turns: reverseTurnPairs(turns), nextCursor: cursorBag.nextCursor };
 };
 
 const fetchPage = async (conversationId, cursor, runtime) => {
@@ -889,11 +916,11 @@ const waitForComposerAttachment = async (composer, opts = {}) => {
   );
 };
 
-/** One OS steal per image bag — visibility preflight and/or stall retry. */
+/** One OS steal per image bag — always before first paste; stall retry reuses. */
 const stealComposerFocusOnce = async (composer, bag) => {
   if (bag.stole) return;
   bag.stole = true;
-  await H.focusTab({ stealOsFocus: true });
+  noteSteal(await H.focusTab({ stealOsFocus: true }));
   try {
     composer?.focus?.();
   } catch {
@@ -902,12 +929,65 @@ const stealComposerFocusOnce = async (composer, bag) => {
   await gSleep(400, 100, 200, 800);
 };
 
+const fileFromPasteImage = (image) => {
+  const mime =
+    String(image.mime || image.contentType || "image/png")
+      .split(";")[0]
+      .trim() || "image/png";
+  let b64 = String(image.data_base64 || image.dataBase64 || "").replace(/\s+/g, "");
+  const dataUrl = /^data:([^;,]+)?(;base64)?,(.+)$/i.exec(b64);
+  if (dataUrl) b64 = dataUrl[3] || "";
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const ext = /png/i.test(mime) ? "png" : /jpe?g/i.test(mime) ? "jpg" : "png";
+  const name = image.name || `attach.${ext}`;
+  return new File([bytes], name, { type: mime });
+};
+
+const findComposerFileInput = (composer) => {
+  const shell = findComposerShell(composer);
+  const roots = [shell, document].filter(Boolean);
+  for (const root of roots) {
+    let nodes;
+    try {
+      nodes = [...root.querySelectorAll('input[type="file"]')];
+    } catch {
+      continue;
+    }
+    for (const inp of nodes) {
+      const acc = String(inp.getAttribute("accept") || "");
+      if (!acc || /image|\*\/\*|application\/octet/i.test(acc)) return inp;
+    }
+    if (nodes[0]) return nodes[0];
+  }
+  return null;
+};
+
+const attachImageViaFileInput = (composer, image) => {
+  const input = findComposerFileInput(composer);
+  if (!input) throw new Error("composer file input not found");
+  const file = fileFromPasteImage(image);
+  const dt = new DataTransfer();
+  dt.items.add(file);
+  try {
+    input.files = dt.files;
+  } catch (err) {
+    throw new Error(`file input assign failed: ${String(err?.message ?? err)}`, {
+      cause: err,
+    });
+  }
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  input.dispatchEvent(new Event("change", { bubbles: true }));
+};
+
 const pasteImageAndWaitForChip = async (composer, img, attachOpts) => {
   await H.humanPasteImage(composer, img);
   await waitForComposerAttachment(composer, attachOpts);
 };
 
 const pasteImagesIntoComposer = async (composer, images, params) => {
+  void params;
   const list = Array.isArray(images) ? images.filter(Boolean) : [];
   if (!list.length) return;
   const baseline = countComposerAttachments(composer);
@@ -916,39 +996,36 @@ const pasteImagesIntoComposer = async (composer, images, params) => {
     const img = list[i];
     const bag = { stole: false };
     const attachOpts = { minCount: i + 1, baseline };
-    // Hidden or unfocused tab: clipboard.write hangs — steal once before first paste.
-    if (document.visibilityState !== "visible" || !document.hasFocus()) {
-      await stealComposerFocusOnce(composer, bag);
-    }
+    // Clipboard + chip need a focused Gemini window — steal before first paste.
+    await stealComposerFocusOnce(composer, bag);
     try {
       await pasteImageAndWaitForChip(composer, img, attachOpts);
     } catch (err) {
       if (err?.cancelled || err?.aborted) throw err;
-      const retryable =
-        !!err?.attachmentMissing || !!err?.imagePasteFailed || !!err?.cdpTimeout;
-      if (!retryable) {
-        if (params?.debug) {
-          throw Models.failWithDebug(
-            String(err?.message ?? err),
-            "image_paste_failed"
-          );
-        }
-        throw err;
-      }
-      // Stall recovery: steal (if not already) + one more paste/wait.
+      noteCdpLast(err);
+      // Stall recovery: steal again + one more paste/wait.
       Page.throwIfRemoteAborted();
+      bag.stole = false;
       await stealComposerFocusOnce(composer, bag);
       try {
         await pasteImageAndWaitForChip(composer, img, attachOpts);
       } catch (err2) {
         if (err2?.cancelled || err2?.aborted) throw err2;
-        const reason = err2?.attachmentMissing
-          ? "attachment_missing"
-          : "image_paste_failed";
-        if (params?.debug) {
-          throw Models.failWithDebug(String(err2?.message ?? err2), reason);
+        noteCdpLast(err2);
+        // Clipboard paste still missing a chip — composer file input fallback.
+        try {
+          attachImageViaFileInput(composer, img);
+          await waitForComposerAttachment(composer, attachOpts);
+        } catch (err3) {
+          if (err3?.cancelled || err3?.aborted) throw err3;
+          const reason = err3?.attachmentMissing || err2?.attachmentMissing
+            ? "attachment_missing"
+            : "image_paste_failed";
+          throw failQuery(
+            String(err3?.message ?? err2?.message ?? err3),
+            reason
+          );
         }
-        throw err2;
       }
     }
     await gSleep(550, 150, 250, 1100);
@@ -1040,7 +1117,7 @@ const waitForSendEnabled = async (composer, params = {}) => {
       // Halfway with no enable → likely backgrounded; steal once then keep waiting.
       if (!stoleOnStall && Date.now() - t0 > budget * 0.45) {
         stoleOnStall = true;
-        await H.focusTab({ stealOsFocus: true });
+        noteSteal(await H.focusTab({ stealOsFocus: true }));
         try {
           composer?.focus?.();
         } catch {
@@ -1081,6 +1158,119 @@ const isGenerating = () => {
   return false;
 };
 
+/** Query-scoped submit/compose diagnostics for fail_diag + timeout dumps. */
+const queryDiag = {
+  compose_phase: null,
+  submit_phase: null,
+  os_steal_ok: null,
+  steal_error: null,
+  enter_err: null,
+  click_err: null,
+  cdp_last: null,
+  tab_created: null,
+  tab_id: null,
+};
+
+const resetQueryDiag = (params = {}) => {
+  queryDiag.compose_phase = null;
+  queryDiag.submit_phase = null;
+  queryDiag.os_steal_ok = null;
+  queryDiag.steal_error = null;
+  queryDiag.enter_err = null;
+  queryDiag.click_err = null;
+  queryDiag.cdp_last = null;
+  queryDiag.tab_created = params?.tab_created ?? null;
+  queryDiag.tab_id = params?.tab_id ?? null;
+};
+
+const noteCdpLast = (src) => {
+  if (!src) return;
+  const method = src.cdpMethod || src.method || null;
+  const type = src.cdpType || src.type || null;
+  if (method || type) {
+    queryDiag.cdp_last = {
+      ...(method ? { method } : {}),
+      ...(type ? { type } : {}),
+    };
+    return;
+  }
+  const msg = String(src.message || src.error || src || "");
+  const m = msg.match(/cdp timeout:\s+(\S+)(?:\s+(\S+))?/i);
+  if (m) {
+    queryDiag.cdp_last = {
+      method: m[1],
+      ...(m[2] ? { type: m[2] } : {}),
+    };
+  }
+};
+
+const noteSteal = (res) => {
+  if (!res) return res;
+  if (res.stole === true) queryDiag.os_steal_ok = res.ok !== false;
+  else if (res.stole === false) queryDiag.os_steal_ok = false;
+  else queryDiag.os_steal_ok = res.ok !== false;
+  if (res.error) queryDiag.steal_error = String(res.error);
+  else if (res.ok === false) queryDiag.steal_error = "steal failed";
+  else queryDiag.steal_error = null;
+  return res;
+};
+
+const stealOsForSubmit = async () => {
+  const res = await H.focusTab({ stealOsFocus: true });
+  noteSteal(res);
+  return res;
+};
+
+const composerFullText = () => {
+  const el = findComposer();
+  return el ? H.composerText(el) : "";
+};
+
+const collectFailDiag = () => {
+  const composer = findComposer();
+  const send = findSendButton(composer, { requireEnabled: false });
+  const text = composer ? H.composerText(composer) : "";
+  return {
+    url: location.href,
+    title: document.title || "",
+    conversation_id: conversationIdFromUrl(),
+    compose_phase: queryDiag.compose_phase,
+    submit_phase: queryDiag.submit_phase,
+    hasFocus: document.hasFocus(),
+    visibilityState: document.visibilityState,
+    os_steal_ok: queryDiag.os_steal_ok,
+    send_enabled: !!(send && sendButtonEnabled(send)),
+    send_button: send
+      ? {
+          "aria-label": send.getAttribute("aria-label"),
+          "aria-disabled": send.getAttribute("aria-disabled"),
+          classes: String(send.className || ""),
+        }
+      : null,
+    composer_chars: text.length,
+    composer_preview: text.slice(0, 240),
+    attachment_count: composer ? countComposerAttachments(composer) : 0,
+    user_query_count: document.querySelectorAll("user-query").length,
+    generating: isGenerating(),
+    tab_created: queryDiag.tab_created,
+    tab_id: queryDiag.tab_id,
+    cdp_last: queryDiag.cdp_last,
+    enter_err: queryDiag.enter_err,
+    click_err: queryDiag.click_err,
+    contentHash: CONTENT_HASH,
+    ...(queryDiag.steal_error ? { steal_error: queryDiag.steal_error } : {}),
+  };
+};
+
+const failQuery = (message, reason) => {
+  const err = Models.failWithDebug(String(message || reason || "query failed"), reason);
+  Object.assign(err, {
+    fail_diag: collectFailDiag(),
+    composer_text: composerFullText(),
+  });
+  return err;
+};
+
 const responseTextLen = () => {
   // Measure only the latest model-response (avoid trailing message-content freezing the length).
   const models = document.querySelectorAll("model-response");
@@ -1110,6 +1300,11 @@ const thinkingNodeHint = (el) => {
   return /thought|thinking/i.test(`${tag} ${cls} ${testId} ${aria}`);
 };
 
+const considerThinkingNode = (el, answer, found) => {
+  if (!el || el === answer || (answer && answer.contains(el))) return;
+  if (thinkingNodeHint(el)) found.push(el);
+};
+
 /** Length of the thoughts/thinking panel beside the latest answer (not the answer body). */
 const thinkingTextLen = () => {
   const models = document.querySelectorAll("model-response");
@@ -1131,14 +1326,10 @@ const thinkingTextLen = () => {
     pools.push(child);
   }
   const found = [];
-  const consider = (el) => {
-    if (!el || el === answer || (answer && answer.contains(el))) return;
-    if (thinkingNodeHint(el)) found.push(el);
-  };
   for (const pool of pools) {
-    consider(pool);
+    considerThinkingNode(pool, answer, found);
     if (pool.querySelectorAll) {
-      for (const el of pool.querySelectorAll("*")) consider(el);
+      for (const el of pool.querySelectorAll("*")) considerThinkingNode(el, answer, found);
     }
   }
   const outer = found.filter((el) => !found.some((other) => other !== el && other.contains(el)));
@@ -1195,9 +1386,10 @@ const composerSafeBottom = () => {
   return vh * 0.85;
 };
 
+const clampNumber = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
+
 /** @returns {{ applied: boolean, topDelta: number }} */
 const scrollReplyTailDuringStream = async () => {
-  const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
   let applied = false;
   let topDelta = 0;
   for (let i = 0; i < 6; i++) {
@@ -1210,7 +1402,7 @@ const scrollReplyTailDuringStream = async () => {
     const root = H.resolveScrollRoot(tail);
     const room = Math.max(0, root.scrollHeight - root.clientHeight - root.scrollTop);
     if (room < 8) return { applied, topDelta };
-    const amount = Math.round(clamp(Math.min(delta, room), 1, 900));
+    const amount = Math.round(clampNumber(Math.min(delta, room), 1, 900));
     const before = root.scrollTop;
     await H.humanScrollInRoot(root, amount);
     const moved = root.scrollTop - before;
@@ -1330,11 +1522,7 @@ const createGenerationWaitState = (timeoutMs) => {
     stable: 0,
     lastLen: -1,
     lastThinking: -1,
-    lastPollAt: start,
-    lastPollGapMs: 0,
-    slowPollStreak: 0,
     hiddenQuietFocused: false,
-    hiddenOsStolen: false,
     lastScrollAt: 0,
     scrollCooldownMs: 0,
     lenAtLastScroll: -1,
@@ -1347,19 +1535,19 @@ const createGenerationWaitState = (timeoutMs) => {
     lastNudgeAt: 0,
     pendingNudge: null,
     minWaitMs: 2500,
-    markProgress() {
-      this.lastProgressAt = Date.now();
-    },
-    finish(extra = {}) {
-      return {
-        sawGen: this.sawGen,
-        peakLen: this.peakLen,
-        elapsed_ms: Date.now() - this.start,
-        ...extra,
-      };
-    },
   };
 };
+
+const markGenerationProgress = (state) => {
+  state.lastProgressAt = Date.now();
+};
+
+const finishGenerationWait = (state, extra = {}) => ({
+  sawGen: state.sawGen,
+  peakLen: state.peakLen,
+  elapsed_ms: Date.now() - state.start,
+  ...extra,
+});
 
 /**
  * Quiet bail: substantive text, or no longer generating.
@@ -1429,7 +1617,7 @@ const generationSettled = (state, bodyLen, active, elapsed) => {
   if (!state.sawGen && !active && elapsed >= state.minWaitMs) {
     if (state.lastLen >= 0 && bodyLen > state.lastLen + 40) {
       state.sawGen = true;
-      state.markProgress();
+      markGenerationProgress(state);
       state.stable = 0;
     } else if (
       // Prior-turn text must not look like a finished empty wait — only when
@@ -1483,26 +1671,11 @@ const emitGenerationDelta = (
 
 /**
  * After ~60s with no answer-length growth: human scrolls + wander.
- * Visible flat_answer does not steal OS focus. Hidden: one quiet tab activate,
- * then a single OS steal only if later poll gaps stay slower than ~2s.
+ * Hidden tabs get one quiet tab activate. Mid-generation never steals OS focus.
  * Does not markProgress() — hard timeout still wins on a true hang.
  */
 const maybeFlatAnswerNudge = async (state, bodyLen) => {
   const now = Date.now();
-  if (
-    state.hiddenQuietFocused &&
-    !state.hiddenOsStolen &&
-    document.visibilityState !== "visible" &&
-    state.lastPollGapMs > 2000 &&
-    state.slowPollStreak >= 2
-  ) {
-    state.hiddenOsStolen = true;
-    try {
-      await H.focusTab({ stealOsFocus: true });
-    } catch {
-      /* ignore */
-    }
-  }
   if (now - state.start < state.nudgeAfterMs) return false;
   if (now - state.lastLenChangeAt < state.nudgeAfterMs) return false;
   if (state.lastNudgeAt && now - state.lastNudgeAt < state.nudgeCooldownMs) return false;
@@ -1557,188 +1730,224 @@ const maybeFlatAnswerNudge = async (state, bodyLen) => {
   return true;
 };
 
-const waitForGenerationEnd = async (timeoutMs, onProgress) => {
-  const state = createGenerationWaitState(timeoutMs);
-  const abortedExit = () => state.finish({ timedOut: true, aborted: true });
+const generationWaitAbortedExit = (state) =>
+  finishGenerationWait(state, { timedOut: true, aborted: true });
 
-  try {
-  while (true) {
-    if (Page.isRemoteAborted()) return abortedExit();
-    const now = Date.now();
-    const pollGap = now - state.lastPollAt;
-    state.lastPollAt = now;
-    state.lastPollGapMs = pollGap;
-    if (pollGap > 2000) state.slowPollStreak += 1;
-    else state.slowPollStreak = 0;
-    const elapsed = now - state.start;
-    // Hard cap stays. Idle uses the same budget but only real growth resets it.
-    if (elapsed >= state.hardLimitMs) break;
-    if (now - state.lastProgressAt >= state.idleLimitMs) break;
+const rearmGenerationProgress = (state, { gen, active, len: bodyLen, thinking_len: thinkingLen }, now) => {
+  const modelCount = document.querySelectorAll("model-response").length;
+  // New reply mounted or prior peak collapsed into a short body → re-arm quiet clocks.
+  const newReplyMounted = modelCount > state.baselineModels;
+  const shortCollapse =
+    bodyLen > 0 &&
+    bodyLen < MIN_SUBSTANTIVE_RESPONSE &&
+    state.peakLen - bodyLen > 40;
+  if (newReplyMounted || shortCollapse) {
+    state.peakLen = bodyLen;
+    markGenerationProgress(state);
+    state.lastLenChangeAt = now;
+    state.stable = 0;
+    if (newReplyMounted) state.baselineModels = modelCount;
+  } else if (bodyLen > state.peakLen) {
+    state.peakLen = bodyLen;
+  }
+  if (thinkingLen > state.peakThinking) state.peakThinking = thinkingLen;
+  if (active) {
+    state.sawGen = true;
+    state.stable = 0;
+    state.lastActivityAt = now;
+  }
+  // lastLen <= 0 arms shortQuietMs when the first non-empty body appears ("pong").
+  const bodyGrew =
+    state.lastLen <= 0 ? bodyLen > 0 : bodyLen > state.lastLen + 15;
+  const thinkGrew =
+    state.lastThinking < 0 ? thinkingLen > 0 : thinkingLen > state.lastThinking + 15;
+  // Growth only. A shrink (thoughts UI collapsing) must not reset idle.
+  // Short finished bodies (!gen, body present): think-only growth must not
+  // reset quiet/idle — Thoughts chrome animating after Stop is gone.
+  const resetQuietOnThink = gen || bodyLen === 0;
+  if (bodyGrew || (thinkGrew && resetQuietOnThink)) {
+    markGenerationProgress(state);
+    state.lastLenChangeAt = now;
+    state.stable = 0;
+  }
+};
 
-    if (location.pathname.includes("/sorry")) {
-      throw Object.assign(new Error("captcha /sorry page"), { captcha: true });
+const rewaitQuietBail = async (state) => {
+  const peakAtQuiet = state.peakLen;
+  const thinkAtQuiet = state.peakThinking;
+  const reWaitUntil = Math.min(
+    state.start + state.hardLimitMs,
+    Date.now() + sampleGauss(4500, 800, 2500, 7000)
+  );
+  let grew = false;
+  while (Date.now() < reWaitUntil) {
+    if (Page.isRemoteAborted()) {
+      return { action: "return", value: generationWaitAbortedExit(state) };
     }
-
-    const {
-      gen,
-      len: bodyLen,
-      busy,
-      active,
-      thinking_len: thinkingLen,
-    } = generationProgressSignals();
-    const modelCount = document.querySelectorAll("model-response").length;
-    // New reply mounted or prior peak collapsed into a short body → re-arm quiet clocks.
-    const newReplyMounted = modelCount > state.baselineModels;
-    const shortCollapse =
-      bodyLen > 0 &&
-      bodyLen < MIN_SUBSTANTIVE_RESPONSE &&
-      state.peakLen - bodyLen > 40;
-    if (newReplyMounted || shortCollapse) {
-      state.peakLen = bodyLen;
-      state.markProgress();
-      state.lastLenChangeAt = now;
-      state.stable = 0;
-      if (newReplyMounted) state.baselineModels = modelCount;
-    } else if (bodyLen > state.peakLen) {
-      state.peakLen = bodyLen;
-    }
-    if (thinkingLen > state.peakThinking) state.peakThinking = thinkingLen;
-    if (active) {
-      state.sawGen = true;
-      state.stable = 0;
-      state.lastActivityAt = now;
-    }
-    // lastLen <= 0 arms shortQuietMs when the first non-empty body appears ("pong").
-    const bodyGrew =
-      state.lastLen <= 0 ? bodyLen > 0 : bodyLen > state.lastLen + 15;
-    const thinkGrew =
-      state.lastThinking < 0 ? thinkingLen > 0 : thinkingLen > state.lastThinking + 15;
-    // Growth only. A shrink (thoughts UI collapsing) must not reset idle.
-    // Short finished bodies (!gen, body present): think-only growth must not
-    // reset quiet/idle — Thoughts chrome animating after Stop is gone.
-    const resetQuietOnThink = gen || bodyLen === 0;
-    if (bodyGrew || (thinkGrew && resetQuietOnThink)) {
-      state.markProgress();
-      state.lastLenChangeAt = now;
-      state.stable = 0;
-    }
-
-    if (shouldQuietBail(state, bodyLen, { gen, active }, now, elapsed)) {
-      await gSleep(850, 180, 450, 1400);
-      // Re-sample after confirm sleep — Stop may still be lit or body still growing.
-      const confirm = generationProgressSignals();
-      if (
-        confirm.gen ||
-        confirm.len > bodyLen + 15 ||
-        (confirm.thinking_len || 0) > thinkingLen + 15
-      ) {
-        state.lastLen = confirm.len;
-        state.lastThinking = confirm.thinking_len || 0;
-        if (confirm.len > state.peakLen) state.peakLen = confirm.len;
-        state.markProgress();
-        state.lastLenChangeAt = Date.now();
-        state.stable = 0;
-        continue;
+    const again = generationProgressSignals();
+    const thinkAgain = again.thinking_len || 0;
+    if (again.len > peakAtQuiet + 40 || thinkAgain > thinkAtQuiet + 40) {
+      state.peakLen = Math.max(state.peakLen, again.len);
+      state.peakThinking = Math.max(state.peakThinking, thinkAgain);
+      state.lastLen = again.len;
+      state.lastThinking = thinkAgain;
+      markGenerationProgress(state);
+      state.lastLenChangeAt = Date.now();
+      grew = true;
+      if (!again.active) {
+        return { action: "return", value: finishGenerationWait(state, { quiet: true }) };
       }
-      // Re-wait only when still active and Stop/gen may continue streaming.
-      // Flat tiny finish (!gen, body < 40) skips the 2.5–7s pad.
-      const flatShortFinish =
-        !confirm.gen && confirm.len > 0 && confirm.len < TINY_RESPONSE;
-      if (confirm.active && !flatShortFinish) {
-        const peakAtQuiet = state.peakLen;
-        const thinkAtQuiet = state.peakThinking;
-        const reWaitUntil = Math.min(
-          state.start + state.hardLimitMs,
-          Date.now() + sampleGauss(4500, 800, 2500, 7000)
-        );
-        let grew = false;
-        while (Date.now() < reWaitUntil) {
-          if (Page.isRemoteAborted()) return abortedExit();
-          const again = generationProgressSignals();
-          const thinkAgain = again.thinking_len || 0;
-          if (again.len > peakAtQuiet + 40 || thinkAgain > thinkAtQuiet + 40) {
-            state.peakLen = Math.max(state.peakLen, again.len);
-            state.peakThinking = Math.max(state.peakThinking, thinkAgain);
-            state.lastLen = again.len;
-            state.lastThinking = thinkAgain;
-            state.markProgress();
-            state.lastLenChangeAt = Date.now();
-            grew = true;
-            if (!again.active) {
-              return state.finish({ quiet: true });
-            }
-            break;
-          }
-          if (!again.active) break;
-          await H.sleep(H.sampleGauss(450, 100, 250, 800));
-        }
-        const after = generationProgressSignals();
-        if (grew && after.active && Date.now() - state.start < state.hardLimitMs) {
-          state.lastLen = after.len;
-          state.lastThinking = after.thinking_len || 0;
-          continue;
-        }
-        if (grew && !after.active) {
-          return state.finish({ quiet: true });
-        }
-      }
-      return state.finish({ timedOut: true, quiet: true });
+      break;
     }
-
-    const { tailEl, tailGap } = await maybeScrollDuringGeneration(state, bodyLen, active);
-    const settled = generationSettled(state, bodyLen, active, elapsed);
-    if (settled === "done") {
-      if (state.peakLen < TINY_RESPONSE) {
-        await gSleep(500, 120, 300, 900);
-      } else {
-        await gSleep(1600, 350, 900, 2800);
-      }
-      const afterDone = generationProgressSignals();
-      if (afterDone.gen || afterDone.len > bodyLen + 15) {
-        state.lastLen = afterDone.len;
-        state.lastThinking = afterDone.thinking_len || 0;
-        if (afterDone.len > state.peakLen) state.peakLen = afterDone.len;
-        state.markProgress();
-        state.lastLenChangeAt = Date.now();
-        state.stable = 0;
-        continue;
-      }
-      return state.finish();
-    }
-    if (settled === "empty") {
-      await gSleep(850, 180, 450, 1400);
-      return state.finish({ sawGen: false });
-    }
-
-    state.lastLen = bodyLen;
-    state.lastThinking = thinkingLen;
-    await maybeFlatAnswerNudge(state, bodyLen);
-    if (elapsed > sampleGauss(2100, 400, 1200, 3500) && Math.random() < 0.12) {
-      try {
-        await H.wanderPointer();
-      } catch {
-        /* ignore */
-      }
-    }
-    emitGenerationDelta(onProgress, state, {
-      gen,
-      busy,
-      bodyLen,
-      thinkingLen,
-      elapsed,
-      now: Date.now(),
-      tailEl,
-      tailGap,
-    });
+    if (!again.active) break;
     await H.sleep(H.sampleGauss(450, 100, 250, 800));
   }
+  const after = generationProgressSignals();
+  if (grew && after.active && Date.now() - state.start < state.hardLimitMs) {
+    state.lastLen = after.len;
+    state.lastThinking = after.thinking_len || 0;
+    return { action: "continue" };
+  }
+  if (grew && !after.active) {
+    return { action: "return", value: finishGenerationWait(state, { quiet: true }) };
+  }
+  return null;
+};
+
+const confirmQuietBail = async (state, bodyLen, thinkingLen) => {
+  await gSleep(850, 180, 450, 1400);
+  // Re-sample after confirm sleep — Stop may still be lit or body still growing.
+  const confirm = generationProgressSignals();
+  if (
+    confirm.gen ||
+    confirm.len > bodyLen + 15 ||
+    (confirm.thinking_len || 0) > thinkingLen + 15
+  ) {
+    state.lastLen = confirm.len;
+    state.lastThinking = confirm.thinking_len || 0;
+    if (confirm.len > state.peakLen) state.peakLen = confirm.len;
+    markGenerationProgress(state);
+    state.lastLenChangeAt = Date.now();
+    state.stable = 0;
+    return { action: "continue" };
+  }
+  // Re-wait only when still active and Stop/gen may continue streaming.
+  // Flat tiny finish (!gen, body < 40) skips the 2.5–7s pad.
+  const flatShortFinish =
+    !confirm.gen && confirm.len > 0 && confirm.len < TINY_RESPONSE;
+  if (confirm.active && !flatShortFinish) {
+    const rewait = await rewaitQuietBail(state);
+    if (rewait) return rewait;
+  }
+  return { action: "return", value: finishGenerationWait(state, { timedOut: true, quiet: true }) };
+};
+
+const confirmGenerationSettled = async (state, settled, bodyLen) => {
+  if (settled === "done") {
+    if (state.peakLen < TINY_RESPONSE) {
+      await gSleep(500, 120, 300, 900);
+    } else {
+      await gSleep(1600, 350, 900, 2800);
+    }
+    const afterDone = generationProgressSignals();
+    if (afterDone.gen || afterDone.len > bodyLen + 15) {
+      state.lastLen = afterDone.len;
+      state.lastThinking = afterDone.thinking_len || 0;
+      if (afterDone.len > state.peakLen) state.peakLen = afterDone.len;
+      markGenerationProgress(state);
+      state.lastLenChangeAt = Date.now();
+      state.stable = 0;
+      return { action: "continue" };
+    }
+    return { action: "return", value: finishGenerationWait(state) };
+  }
+  if (settled === "empty") {
+    await gSleep(850, 180, 450, 1400);
+    return { action: "return", value: finishGenerationWait(state, { sawGen: false }) };
+  }
+  return null;
+};
+
+const maybeWanderDuringGeneration = async (elapsed) => {
+  if (elapsed > sampleGauss(2100, 400, 1200, 3500) && Math.random() < 0.12) {
+    try {
+      await H.wanderPointer();
+    } catch {
+      /* ignore */
+    }
+  }
+};
+
+const tickGenerationWait = async (state, onProgress) => {
+  if (Page.isRemoteAborted()) {
+    return { done: true, value: generationWaitAbortedExit(state) };
+  }
+  const now = Date.now();
+  const elapsed = now - state.start;
+  // Hard cap stays. Idle uses the same budget but only real growth resets it.
+  if (elapsed >= state.hardLimitMs) return { done: true, timeout: true };
+  if (now - state.lastProgressAt >= state.idleLimitMs) return { done: true, timeout: true };
+
+  if (location.pathname.includes("/sorry")) {
+    throw Object.assign(new Error("captcha /sorry page"), { captcha: true });
+  }
+
+  const signals = generationProgressSignals();
+  const { gen, len: bodyLen, busy, active, thinking_len: thinkingLen } = signals;
+  rearmGenerationProgress(state, signals, now);
+
+  if (shouldQuietBail(state, bodyLen, { gen, active }, now, elapsed)) {
+    const quiet = await confirmQuietBail(state, bodyLen, thinkingLen);
+    if (quiet.action === "continue") return { done: false };
+    return { done: true, value: quiet.value };
+  }
+
+  const { tailEl, tailGap } = await maybeScrollDuringGeneration(state, bodyLen, active);
+  const settled = generationSettled(state, bodyLen, active, elapsed);
+  const settleOut = await confirmGenerationSettled(state, settled, bodyLen);
+  if (settleOut?.action === "continue") return { done: false };
+  if (settleOut?.action === "return") return { done: true, value: settleOut.value };
+
+  state.lastLen = bodyLen;
+  state.lastThinking = thinkingLen;
+  await maybeFlatAnswerNudge(state, bodyLen);
+  await maybeWanderDuringGeneration(elapsed);
+  emitGenerationDelta(onProgress, state, {
+    gen,
+    busy,
+    bodyLen,
+    thinkingLen,
+    elapsed,
+    now: Date.now(),
+    tailEl,
+    tailGap,
+  });
+  await H.sleep(H.sampleGauss(450, 100, 250, 800));
+  return { done: false };
+};
+
+const runGenerationWaitLoop = async (state, onProgress) => {
+  while (true) {
+    const tick = await tickGenerationWait(state, onProgress);
+    if (tick.timeout) return null;
+    if (tick.done) return tick.value;
+  }
+};
+
+const waitForGenerationEnd = async (timeoutMs, onProgress) => {
+  const state = createGenerationWaitState(timeoutMs);
+  try {
+    const finished = await runGenerationWaitLoop(state, onProgress);
+    if (finished) return finished;
   } catch (err) {
     if (err?.captcha) throw err;
-    if (err?.cancelled || err?.aborted || Page.isRemoteAborted()) return abortedExit();
+    if (err?.cancelled || err?.aborted || Page.isRemoteAborted()) {
+      return generationWaitAbortedExit(state);
+    }
     throw err;
   }
   await gSleep(850, 180, 450, 1400);
-  return state.finish({ timedOut: true });
+  return finishGenerationWait(state, { timedOut: true });
 };
 
 const normalizePromptNeedle = (s) =>
@@ -1897,6 +2106,25 @@ const assertOnConversation = (wantId) => {
   return have;
 };
 
+const waitForConversation = async (wantId) => {
+  const want = String(wantId || "").toLowerCase();
+  if (!want) return conversationIdFromUrl();
+  const matched = await pollUntil({
+    signal: Page.getRemoteAbortSignal(),
+    deadlineMs: 12_000,
+    mean: 280,
+    sigma: 70,
+    lo: 140,
+    hi: 480,
+    sample: () => {
+      Page.throwIfRemoteAborted();
+      return conversationIdFromUrl() === want ? true : null;
+    },
+  });
+  if (matched || conversationIdFromUrl() === want) return want;
+  return assertOnConversation(want);
+};
+
 const scrapeConversations = ({ query, limit, offset }) => {
   const q = (query || "").toLowerCase();
   const links = [...document.querySelectorAll('a[href*="/app/"]')];
@@ -1930,6 +2158,70 @@ const remoteSearchConversations = async (params) => {
   };
 };
 
+const searchMessageRows = (list, id) =>
+  (list || []).map((t) => ({
+    source: SearchSource.GEMINI_LIVE,
+    conversation_id: id,
+    title: pageTitle(),
+    role: t.role,
+    text: t.text,
+    account: detectAccount(),
+  }));
+
+const filterSearchMessageHits = (list, qNorm) => {
+  if (!qNorm) return list;
+  return list.filter((r) => normalizePromptNeedle(r.text).includes(qNorm));
+};
+
+const loadSearchMessageTurns = async (id) => {
+  try {
+    const rpc = await extractFullThread(id);
+    return {
+      rpcTurns: rpc.turns || [],
+      complete: rpc.complete !== false,
+      source: ExtractSource.RPC,
+    };
+  } catch {
+    return {
+      rpcTurns: scrapeDomTurns(),
+      complete: false,
+      source: ExtractSource.DOM,
+    };
+  }
+};
+
+const scanDomSearchHits = async (params, qNorm, id, rpcTurns, source) => {
+  for (const el of document.querySelectorAll("user-query, model-response")) {
+    expandShowMoreIn(el);
+  }
+  const anchor =
+    latestModelResponseEl() || document.querySelector("user-query") || document.body;
+  const chatRoot = H.resolveScrollRoot(anchor);
+  for (let i = 0; i < 8; i++) {
+    const domRows = filterSearchMessageHits(searchMessageRows(scrapeDomTurns(), id), qNorm);
+    if (domRows.length) {
+      const offset = params.offset || 0;
+      const limit = params.limit || 20;
+      return {
+        hits: domRows.slice(offset, offset + limit),
+        complete: false,
+        turns: rpcTurns,
+        source,
+      };
+    }
+    try {
+      await H.humanScrollInRoot(
+        chatRoot,
+        -Math.round(sampleGauss(320, 80, 160, 480))
+      );
+    } catch {
+      /* ignore */
+    }
+    await gSleep(400, 100, 200, 700);
+  }
+  return null;
+};
+
 const remoteSearchMessages = async (params) => {
   const id = params.conversation_id || conversationIdFromUrl();
   if (!id) throw new Error("conversation_id required");
@@ -1938,65 +2230,12 @@ const remoteSearchMessages = async (params) => {
   const qRaw = params.query || "";
   const qNorm = qRaw ? normalizePromptNeedle(qRaw) : "";
 
-  let rpcTurns;
-  let complete;
-  let source;
-  try {
-    const rpc = await extractFullThread(id);
-    rpcTurns = rpc.turns || [];
-    complete = rpc.complete !== false;
-    source = ExtractSource.RPC;
-  } catch {
-    rpcTurns = scrapeDomTurns();
-    complete = false;
-    source = ExtractSource.DOM;
-  }
-
-  const toRows = (list) =>
-    (list || []).map((t) => ({
-      source: SearchSource.GEMINI_LIVE,
-      conversation_id: id,
-      title: pageTitle(),
-      role: t.role,
-      text: t.text,
-      account: detectAccount(),
-    }));
-  const filterHits = (list) => {
-    if (!qNorm) return list;
-    return list.filter((r) => normalizePromptNeedle(r.text).includes(qNorm));
-  };
-
-  let rows = filterHits(toRows(rpcTurns));
+  const { rpcTurns, complete, source } = await loadSearchMessageTurns(id);
+  let rows = filterSearchMessageHits(searchMessageRows(rpcTurns, id), qNorm);
 
   if (qNorm && !rows.length) {
-    for (const el of document.querySelectorAll("user-query, model-response")) {
-      expandShowMoreIn(el);
-    }
-    const anchor =
-      latestModelResponseEl() || document.querySelector("user-query") || document.body;
-    const chatRoot = H.resolveScrollRoot(anchor);
-    for (let i = 0; i < 8; i++) {
-      const domRows = filterHits(toRows(scrapeDomTurns()));
-      if (domRows.length) {
-        const offset = params.offset || 0;
-        const limit = params.limit || 20;
-        return {
-          hits: domRows.slice(offset, offset + limit),
-          complete: false,
-          turns: rpcTurns,
-          source,
-        };
-      }
-      try {
-        await H.humanScrollInRoot(
-          chatRoot,
-          -Math.round(sampleGauss(320, 80, 160, 480))
-        );
-      } catch {
-        /* ignore */
-      }
-      await gSleep(400, 100, 200, 700);
-    }
+    const scanned = await scanDomSearchHits(params, qNorm, id, rpcTurns, source);
+    if (scanned) return scanned;
   }
 
   if (qNorm && !rows.length) {
@@ -2120,45 +2359,30 @@ const findNewChatControl = () => {
   return null;
 };
 
-/** Force a blank Gemini thread before compose when no conversation_id was requested. */
-const ensureNewChat = async ({ debug = false } = {}) => {
-  Page.throwIfRemoteAborted();
-  const turnCount = () =>
-    document.querySelectorAll("user-query, model-response").length;
-  // Blank = no cid AND no turns. "/app" with remounted densify still has turns.
-  const isBlank = () => !conversationIdFromUrl() && turnCount() === 0;
-  const confirmBlank = async () => {
-    if (!isBlank()) return false;
-    await gSleep(280, 60, 140, 450);
-    return isBlank();
-  };
-  if (await confirmBlank()) {
-    // Fresh active:false tab still needs activation before picker/compose.
-    await H.focusTab({ stealOsFocus: false });
-    return { ok: true, skipped: true, conversation_id: conversationIdFromUrl() };
-  }
+const newChatTurnCount = () =>
+  document.querySelectorAll("user-query, model-response").length;
 
-  const ctrl = findNewChatControl();
-  if (!ctrl) {
-    const msg =
-      "fresh query landed on an existing thread and New chat control was not found";
-    if (debug) throw Models.failWithDebug(msg, "new_chat_missing");
-    throw new Error(msg);
-  }
-  // Tab-active only first; OS steal if blank never arrives.
-  await H.focusTab({ stealOsFocus: false });
-  await H.humanClick(ctrl);
+// Blank = no cid AND no turns. "/app" with remounted densify still has turns.
+const isNewChatBlank = () => !conversationIdFromUrl() && newChatTurnCount() === 0;
+
+const confirmNewChatBlank = async () => {
+  if (!isNewChatBlank()) return false;
+  await gSleep(280, 60, 140, 450);
+  return isNewChatBlank();
+};
+
+const waitForNewChatBlank = async () => {
   const deadline = Date.now() + sampleGauss(9000, 1200, 6000, 14000);
   const stallAt = Date.now() + sampleGauss(4200, 700, 2800, 5500);
   let stoleOnStall = false;
   while (Date.now() < deadline) {
     Page.throwIfRemoteAborted();
-    if (await confirmBlank()) {
+    if (await confirmNewChatBlank()) {
       return { ok: true, skipped: false, conversation_id: conversationIdFromUrl() };
     }
     if (!stoleOnStall && Date.now() >= stallAt) {
       stoleOnStall = true;
-      await H.focusTab({ stealOsFocus: true });
+      noteSteal(await H.focusTab({ stealOsFocus: true }));
       const again = findNewChatControl();
       if (again) {
         try {
@@ -2171,13 +2395,34 @@ const ensureNewChat = async ({ debug = false } = {}) => {
     await gSleep(380, 80, 180, 700);
   }
   const cid = conversationIdFromUrl();
-  const turns = turnCount();
+  const turns = newChatTurnCount();
   if (cid || turns > 0) {
     const msg = `fresh query still on existing thread ${cid || "no-id"} with ${turns} turns`;
-    if (debug) throw Models.failWithDebug(msg, "new_chat_failed");
-    throw new Error(msg);
+    throw failQuery(msg, "new_chat_failed");
   }
   return { ok: true, skipped: false, conversation_id: cid };
+};
+
+/** Force a blank Gemini thread before compose when no conversation_id was requested. */
+const ensureNewChat = async ({ debug = false } = {}) => {
+  void debug;
+  Page.throwIfRemoteAborted();
+  if (await confirmNewChatBlank()) {
+    // Fresh active:false tab still needs activation before picker/compose.
+    await H.focusTab({ stealOsFocus: false });
+    return { ok: true, skipped: true, conversation_id: conversationIdFromUrl() };
+  }
+
+  const ctrl = findNewChatControl();
+  if (!ctrl) {
+    const msg =
+      "fresh query landed on an existing thread and New chat control was not found";
+    throw failQuery(msg, "new_chat_missing");
+  }
+  // Tab-active only first; OS steal if blank never arrives.
+  await H.focusTab({ stealOsFocus: false });
+  await H.humanClick(ctrl);
+  return waitForNewChatBlank();
 };
 
 const selectModelForQuery = async (params, emit) => {
@@ -2199,6 +2444,7 @@ const selectModelForQuery = async (params, emit) => {
   );
   await emit(EventType.MODEL_SELECTED, sel);
   modelActualLabel = sel.label || Models.readActiveModelLabel();
+  queryDiag.compose_phase = "model";
   await emit(EventType.DELTA, {
     composing: true,
     response_len: 0,
@@ -2207,13 +2453,7 @@ const selectModelForQuery = async (params, emit) => {
   return { modelRequested, effortRequested, modelActualLabel };
 };
 
-const composePromptInGemini = async (text, params, emit) => {
-  Page.throwIfRemoteAborted();
-  const composer = findComposer();
-  if (!composer) {
-    if (params.debug) throw Models.failWithDebug("composer not found", "composer_not_found");
-    throw new Error("composer not found");
-  }
+const prepareComposerForType = async (composer, emit) => {
   // Quiet path: activate tab only; steal OS focus only if type fails.
   await H.focusTab({ stealOsFocus: false });
   try {
@@ -2229,6 +2469,7 @@ const composePromptInGemini = async (text, params, emit) => {
     /* ignore */
   }
   await H.betweenActions();
+  queryDiag.compose_phase = "before_type";
   await emit(EventType.DELTA, {
     composing: true,
     response_len: 0,
@@ -2240,12 +2481,16 @@ const composePromptInGemini = async (text, params, emit) => {
   } catch {
     /* ignore */
   }
+};
+
+const typePromptOrStealRetry = async (composer, text) => {
   try {
     await H.humanType(composer, text);
   } catch (err) {
     if (err?.cancelled || err?.aborted) throw err;
+    noteCdpLast(err);
     // Stall recovery: steal OS focus once and retry type.
-    await H.focusTab({ stealOsFocus: true });
+    noteSteal(await H.focusTab({ stealOsFocus: true }));
     try {
       composer.focus?.();
     } catch {
@@ -2255,47 +2500,53 @@ const composePromptInGemini = async (text, params, emit) => {
       await H.humanType(composer, text);
     } catch (err2) {
       if (err2?.cancelled || err2?.aborted) throw err2;
-      if (params.debug) {
-        throw Models.failWithDebug(
-          String(err2?.message ?? err2),
-          err2?.composeFailed ? "compose_failed" : "compose_error"
-        );
-      }
-      throw err2;
+      noteCdpLast(err2);
+      throw failQuery(
+        String(err2?.message ?? err2),
+        err2?.composeFailed ? "compose_failed" : "compose_error"
+      );
     }
   }
+};
+
+const emitAfterType = async (emit) => {
   Page.throwIfRemoteAborted();
+  queryDiag.compose_phase = "after_type";
   await emit(EventType.DELTA, {
     composing: true,
     response_len: 0,
     compose_phase: "after_type",
   });
-  if (!H.composerHasPrompt(composer, text)) {
-    // Quiet type looked ok but buffer incomplete — steal + retype once.
-    await H.focusTab({ stealOsFocus: true });
-    try {
-      composer.focus?.();
-    } catch {
-      /* ignore */
-    }
-    try {
-      await H.humanType(composer, text);
-    } catch (err) {
-      if (err?.cancelled || err?.aborted) throw err;
-      if (params.debug) {
-        throw Models.failWithDebug(
-          String(err?.message ?? err),
-          err?.composeFailed ? "compose_failed" : "compose_error"
-        );
-      }
-      throw err;
-    }
-    if (!H.composerHasPrompt(composer, text)) {
-      const msg = "composer does not contain full prompt; refusing to send";
-      if (params.debug) throw Models.failWithDebug(msg, "compose_failed");
-      throw new Error(msg);
-    }
+};
+
+const retypeIfPromptIncomplete = async (composer, text) => {
+  if (H.composerHasPrompt(composer, text)) return;
+  // Quiet type looked ok but buffer incomplete — steal + retype once.
+  noteSteal(await H.focusTab({ stealOsFocus: true }));
+  try {
+    composer.focus?.();
+  } catch {
+    /* ignore */
   }
+  try {
+    await H.humanType(composer, text);
+  } catch (err) {
+    if (err?.cancelled || err?.aborted) throw err;
+    noteCdpLast(err);
+    throw failQuery(
+      String(err?.message ?? err),
+      err?.composeFailed ? "compose_failed" : "compose_error"
+    );
+  }
+  if (!H.composerHasPrompt(composer, text)) {
+    throw failQuery(
+      "composer does not contain full prompt; refusing to send",
+      "compose_failed"
+    );
+  }
+};
+
+const attachQueryImagesIfAny = async (composer, params, emit) => {
   // Paste images after text compose (humanType clears the composer) and before submit.
   if (Array.isArray(params.images) && params.images.length) {
     await emit(EventType.DELTA, { composing: true, response_len: 0, attaching: true });
@@ -2303,6 +2554,19 @@ const composePromptInGemini = async (text, params, emit) => {
     Page.throwIfRemoteAborted();
     await emit(EventType.DELTA, { composing: true, response_len: 0, attaching: false });
   }
+};
+
+const composePromptInGemini = async (text, params, emit) => {
+  Page.throwIfRemoteAborted();
+  const composer = findComposer();
+  if (!composer) {
+    throw failQuery("composer not found", "composer_not_found");
+  }
+  await prepareComposerForType(composer, emit);
+  await typePromptOrStealRetry(composer, text);
+  await emitAfterType(emit);
+  await retypeIfPromptIncomplete(composer, text);
+  await attachQueryImagesIfAny(composer, params, emit);
   await H.betweenActions();
   return composer;
 };
@@ -2331,109 +2595,185 @@ const pollSubmitStart = async (snap, deadlineMs) => {
   return !!ok || submitStarted(snap);
 };
 
-/** Fallback path = stall → optional steal so CDP click lands. */
-const trySendClick = async (composer, send, snap, { steal = true } = {}) => {
-  if (steal) await H.focusTab({ stealOsFocus: true });
-  const btn =
-    findSendButton(composer, { requireEnabled: true }) ||
-    send ||
-    findSendButton(composer, { requireEnabled: true });
-  if (!btn) return false;
-  await H.humanClick(btn, { forceCdp: true });
-  return pollSubmitStart(snap, sampleGauss(3200, 500, 2200, 4200));
+const emitSubmitDelta = async (emit, phase) => {
+  queryDiag.submit_phase = phase;
+  await emit(EventType.DELTA, {
+    composing: true,
+    response_len: 0,
+    submit_phase: phase,
+    hasFocus: document.hasFocus(),
+    visibilityState: document.visibilityState,
+    os_steal_ok: queryDiag.os_steal_ok,
+    ...(queryDiag.steal_error ? { steal_error: queryDiag.steal_error } : {}),
+  });
 };
 
-const submitPromptAndWaitForCid = async (composer, text, params, emit) => {
-  Page.throwIfRemoteAborted();
-  const snapBefore = {
-    responseLen: responseTextLen(),
-    userQueries: document.querySelectorAll("user-query").length,
-    generating: isGenerating(),
-  };
-
-  let send;
-  try {
-    send = await waitForSendEnabled(composer, params);
-  } catch (err) {
-    if (err?.sendDisabled) {
-      const msg = String(err.message || "send button stayed disabled");
-      if (params.debug) throw Models.failWithDebug(msg, "send_disabled");
-      throw err;
-    }
-    throw err;
-  }
-
-  // Quiet first attempt: tab-active only (no OS steal).
-  await H.focusTab({ stealOsFocus: false });
+const pressEnterSubmit = async (composer) => {
   try {
     composer.focus();
   } catch {
     /* ignore */
   }
+  await H.humanKey(composer, "Enter", { requireCdp: true });
+};
 
-  let enterErr = null;
+/** Fallback path = stall → optional steal so a direct CDP click lands. */
+const trySendClick = async (composer, send, snap, { steal = true } = {}) => {
+  if (steal) await stealOsForSubmit();
+  const btn =
+    findSendButton(composer, { requireEnabled: true }) ||
+    send ||
+    findSendButton(composer, { requireEnabled: true });
+  if (!btn) return false;
   try {
-    await H.humanKey(composer, "Enter", { requireCdp: true });
+    await H.humanClick(btn, { forceCdp: true, direct: true });
   } catch (err) {
-    enterErr = err;
+    queryDiag.click_err = String(err?.message ?? err);
+    noteCdpLast(err);
+    throw err;
   }
-  let started = await pollSubmitStart(snapBefore, sampleGauss(3200, 500, 2200, 4200));
+  return pollSubmitStart(snap, sampleGauss(3200, 500, 2200, 4200));
+};
 
-  if (!started) {
-    // Enter didn't start generation — steal + Send click.
-    try {
-      started = await trySendClick(composer, send, snapBefore, { steal: true });
-    } catch (err) {
-      if (!enterErr) enterErr = err;
-    }
-  }
-  // Still stuck / not visible — steal + Enter + click again.
-  if (!started) {
-    await H.focusTab({ stealOsFocus: true });
-    try {
-      composer.focus();
-    } catch {
-      /* ignore */
-    }
-    try {
-      await H.humanKey(composer, "Enter", { requireCdp: true });
-    } catch {
-      /* click next */
-    }
-    started = await pollSubmitStart(snapBefore, sampleGauss(2800, 400, 2000, 3500));
-    if (!started) {
-      try {
-        started = await trySendClick(composer, send, snapBefore, { steal: false });
-      } catch {
-        /* fall through */
-      }
-    }
-  }
+const snapshotSubmitStart = () => ({
+  responseLen: responseTextLen(),
+  userQueries: document.querySelectorAll("user-query").length,
+  generating: isGenerating(),
+});
 
-  if (!started) {
-    const disabled = findSendButton(composer, { requireEnabled: false });
-    const msg = disabled && !sendButtonEnabled(disabled)
-      ? "send button stayed disabled"
-      : enterErr
-        ? `submit not accepted (${String(enterErr.message || enterErr)})`
-        : "submit not accepted";
-    if (params.debug) {
-      throw Models.failWithDebug(
-        msg,
-        disabled && !sendButtonEnabled(disabled) ? "send_disabled" : "submit_failed"
-      );
+const waitEnabledSendOrThrow = async (composer, params) => {
+  try {
+    return await waitForSendEnabled(composer, params);
+  } catch (err) {
+    if (err?.sendDisabled) {
+      throw failQuery(String(err.message || "send button stayed disabled"), "send_disabled");
     }
-    throw Object.assign(new Error(msg), {
-      sendDisabled: !!(disabled && !sendButtonEnabled(disabled)),
+    throw err;
+  }
+};
+
+const noteSubmitEnterErr = (err, bag, { remember = true } = {}) => {
+  if (remember && !bag.enterErr) bag.enterErr = err;
+  queryDiag.enter_err = String(err?.message ?? err);
+  noteCdpLast(err);
+};
+
+const tryEnterSubmitOnce = async (composer, snap, emit, bag, {
+  phase = "enter",
+  pollDeadline,
+  rememberEnterErr = true,
+} = {}) => {
+  // Submit is stall/recovery: steal OS focus before Enter (first and retries).
+  await stealOsForSubmit();
+  await emitSubmitDelta(emit, phase);
+  try {
+    await pressEnterSubmit(composer);
+  } catch (err) {
+    noteSubmitEnterErr(err, bag, { remember: rememberEnterErr });
+  }
+  const started = await pollSubmitStart(snap, pollDeadline);
+  await emitSubmitDelta(emit, "enter_poll");
+  return started;
+};
+
+const trySendClickCatching = async (composer, send, snap, emit, bag, {
+  steal = true,
+  rememberAsEnterErr = true,
+} = {}) => {
+  await emitSubmitDelta(emit, "send_click");
+  try {
+    return await trySendClick(composer, send, snap, { steal });
+  } catch (err) {
+    if (rememberAsEnterErr && !bag.enterErr) bag.enterErr = err;
+    queryDiag.click_err = String(err?.message ?? err);
+    noteCdpLast(err);
+    return false;
+  }
+};
+
+const runSubmitEnterClickLadder = async (composer, send, snap, emit) => {
+  const bag = { enterErr: null };
+  let started = await tryEnterSubmitOnce(composer, snap, emit, bag, {
+    phase: "enter",
+    pollDeadline: sampleGauss(3200, 500, 2200, 4200),
+  });
+  if (!started) {
+    // Enter returned but submit did not start — steal + Enter again before mouse/Send.
+    started = await tryEnterSubmitOnce(composer, snap, emit, bag, {
+      phase: "retry",
+      pollDeadline: sampleGauss(3200, 500, 2200, 4200),
     });
   }
-
-  let id = conversationIdFromUrl();
-  for (let i = 0; i < 24 && !id; i++) {
-    Page.throwIfRemoteAborted();
-    await gSleep(260, 60, 140, 450);
-    id = conversationIdFromUrl();
+  if (!started) {
+    started = await trySendClickCatching(composer, send, snap, emit, bag, {
+      steal: true,
+      rememberAsEnterErr: true,
+    });
   }
+  // Still stuck — steal + Enter + click again.
+  if (!started) {
+    started = await tryEnterSubmitOnce(composer, snap, emit, bag, {
+      phase: "retry",
+      pollDeadline: sampleGauss(2800, 400, 2000, 3500),
+      rememberEnterErr: false,
+    });
+    if (!started) {
+      started = await trySendClickCatching(composer, send, snap, emit, bag, {
+        steal: false,
+        rememberAsEnterErr: false,
+      });
+    }
+  }
+  return { started, enterErr: bag.enterErr };
+};
+
+const throwSubmitFailed = (composer, enterErr) => {
+  const disabled = findSendButton(composer, { requireEnabled: false });
+  const msg = disabled && !sendButtonEnabled(disabled)
+    ? "send button stayed disabled"
+    : enterErr
+      ? `submit not accepted (${String(enterErr.message || enterErr)})`
+      : "submit not accepted";
+  throw failQuery(
+    msg,
+    disabled && !sendButtonEnabled(disabled) ? "send_disabled" : "submit_failed"
+  );
+};
+
+const waitForSubmittedConversationId = async () => {
+  const bag = { id: conversationIdFromUrl() };
+  if (!bag.id) {
+    await pollUntil({
+      signal: Page.getRemoteAbortSignal(),
+      deadlineMs: 15_000,
+      mean: 280,
+      sigma: 70,
+      lo: 140,
+      hi: 480,
+      sample: () => {
+        Page.throwIfRemoteAborted();
+        bag.id = conversationIdFromUrl();
+        return bag.id ? true : null;
+      },
+    });
+    bag.id = conversationIdFromUrl() || bag.id;
+  }
+  return bag.id;
+};
+
+const submitPromptAndWaitForCid = async (composer, text, params, emit) => {
+  void text;
+  Page.throwIfRemoteAborted();
+  const snapBefore = snapshotSubmitStart();
+  const send = await waitEnabledSendOrThrow(composer, params);
+  const { started, enterErr } = await runSubmitEnterClickLadder(
+    composer,
+    send,
+    snapBefore,
+    emit
+  );
+  if (!started) throwSubmitFailed(composer, enterErr);
+  const id = await waitForSubmittedConversationId();
   await emit(EventType.SUBMITTED, { conversation_id: id });
   return id;
 };
@@ -2613,29 +2953,7 @@ const snapQueryDomArtifacts = async () => {
   return { snapUserText, snapAssistantText };
 };
 
-const remoteQuery = async (params, emit) => {
-  const text = params.text || "";
-  if (!text) throw new Error("query text required");
-  Page.throwIfRemoteAborted();
-
-  if (params.conversation_id) {
-    assertOnConversation(params.conversation_id);
-  } else {
-    await ensureNewChat({ debug: !!params.debug });
-  }
-
-  const { modelRequested, effortRequested, modelActualLabel } = await selectModelForQuery(
-    params,
-    emit
-  );
-  const composer = await composePromptInGemini(text, params, emit);
-  const preSubmitLen = responseTextLen();
-  let id = await submitPromptAndWaitForCid(composer, text, params, emit);
-
-  const timeoutMs = Math.max(15, Math.min(600, Number(params.timeout_s) || 180)) * 1000;
-  const { gen, waitErr } = await runQueryGenerationWait(timeoutMs, emit);
-  const { snapUserText, snapAssistantText } = await snapQueryDomArtifacts();
-
+const recoverQueryConversationId = async (id, waitErr) => {
   id = conversationIdFromUrl() || id;
   for (let i = 0; i < 20 && !id; i++) {
     if (Page.isRemoteAborted()) break;
@@ -2643,10 +2961,16 @@ const remoteQuery = async (params, emit) => {
     id = conversationIdFromUrl();
   }
   if (!id) {
-    if (waitErr) throw waitErr;
-    throw new Error("conversation id missing after submit");
+    if (waitErr) {
+      if (waitErr?.fail_diag) throw waitErr;
+      throw failQuery(String(waitErr?.message ?? waitErr), "submit_missing_cid");
+    }
+    throw failQuery("conversation id missing after submit", "submit_missing_cid");
   }
+  return id;
+};
 
+const noteQueryChipAfterSubmit = async (modelRequested, emit) => {
   const afterLabel = Models.readActiveModelLabel();
   const chipUnreadable = !!(modelRequested && !afterLabel);
   const matchesRequested =
@@ -2660,8 +2984,10 @@ const remoteQuery = async (params, emit) => {
       reason: chipUnreadable ? "chip_unreadable" : "chip_mismatch_or_auto_switch",
     });
   }
+  return { afterLabel, chipUnreadable, modelChanged };
+};
 
-  let extracted;
+const extractQueryTurnsOrDom = async (id, text, gen, timeoutMs) => {
   try {
     // Near the hard cap (or after broker cancel) keep extract inside the
     // salvage window — do not start another full timeout.
@@ -2670,11 +2996,24 @@ const remoteQuery = async (params, emit) => {
     const extractGen = hurried
       ? { ...gen, elapsed_ms: Math.max(Number(gen?.elapsed_ms) || 0, timeoutMs - 12_000) }
       : gen;
-    extracted = await extractQueryTurns(id, text, extractGen, timeoutMs);
+    return await extractQueryTurns(id, text, extractGen, timeoutMs);
   } catch (err) {
     if (err?.captcha) throw err;
-    extracted = { turns: scrapeDomTurns(), complete: false, source: ExtractSource.DOM };
+    return { turns: scrapeDomTurns(), complete: false, source: ExtractSource.DOM };
   }
+};
+
+const extractAndSalvageQueryTurns = async ({
+  id,
+  text,
+  gen,
+  timeoutMs,
+  waitErr,
+  snapUserText,
+  snapAssistantText,
+  preSubmitLen,
+}) => {
+  const extracted = await extractQueryTurnsOrDom(id, text, gen, timeoutMs);
   let turns = extracted.turns || [];
   let complete = extracted.complete;
   let source = extracted.source;
@@ -2697,7 +3036,10 @@ const remoteQuery = async (params, emit) => {
     if (waitErr) throw waitErr;
     throw err;
   }
+  return { turns, complete, source };
+};
 
+const skimAfterQueryExtract = async () => {
   try {
     const skimEl = latestModelResponseEl();
     if (skimEl) {
@@ -2709,12 +3051,14 @@ const remoteQuery = async (params, emit) => {
   } catch {
     /* soft-fail */
   }
+};
+
+const emitQueryTurnAndDetach = async (emit, id, turns, source) => {
   await emit(EventType.TURN, {
     conversation_id: id,
     turn_count: turns.length,
     extract_source: source || ExtractSource.DOM,
   });
-
   try {
     await chrome.runtime.sendMessage({
       type: MsgType.TRUSTED_INPUT,
@@ -2723,22 +3067,83 @@ const remoteQuery = async (params, emit) => {
   } catch {
     /* ignore */
   }
+};
 
-  const images = collectTurnImages(turns);
-  return {
-    conversation_id: id,
-    title: pageTitle(),
+const buildRemoteQueryResult = ({
+  id,
+  turns,
+  complete,
+  modelRequested,
+  effortRequested,
+  afterLabel,
+  modelActualLabel,
+  modelChanged,
+  chipUnreadable,
+}) => ({
+  conversation_id: id,
+  title: pageTitle(),
+  turns,
+  images: collectTurnImages(turns),
+  complete,
+  model: modelRequested,
+  effort: effortRequested,
+  model_requested: modelRequested,
+  model_actual: afterLabel || modelActualLabel,
+  model_changed: !!modelChanged,
+  chip_unreadable: !!chipUnreadable,
+  account: detectAccount(),
+});
+
+const remoteQuery = async (params, emit) => {
+  const text = params.text || "";
+  resetQueryDiag(params);
+  if (!text) throw failQuery("query text required", "query_text_required");
+  Page.throwIfRemoteAborted();
+
+  if (params.conversation_id) {
+    await waitForConversation(params.conversation_id);
+  } else {
+    await ensureNewChat({ debug: !!params.debug });
+  }
+
+  const { modelRequested, effortRequested, modelActualLabel } = await selectModelForQuery(
+    params,
+    emit
+  );
+  const composer = await composePromptInGemini(text, params, emit);
+  const preSubmitLen = responseTextLen();
+  let id = await submitPromptAndWaitForCid(composer, text, params, emit);
+
+  const timeoutMs = Math.max(15, Math.min(600, Number(params.timeout_s) || 180)) * 1000;
+  const { gen, waitErr } = await runQueryGenerationWait(timeoutMs, emit);
+  const { snapUserText, snapAssistantText } = await snapQueryDomArtifacts();
+
+  id = await recoverQueryConversationId(id, waitErr);
+  const chip = await noteQueryChipAfterSubmit(modelRequested, emit);
+  const { turns, complete, source } = await extractAndSalvageQueryTurns({
+    id,
+    text,
+    gen,
+    timeoutMs,
+    waitErr,
+    snapUserText,
+    snapAssistantText,
+    preSubmitLen,
+  });
+
+  await skimAfterQueryExtract();
+  await emitQueryTurnAndDetach(emit, id, turns, source);
+  return buildRemoteQueryResult({
+    id,
     turns,
-    images,
     complete,
-    model: modelRequested,
-    effort: effortRequested,
-    model_requested: modelRequested,
-    model_actual: afterLabel || modelActualLabel,
-    model_changed: !!modelChanged,
-    chip_unreadable: !!chipUnreadable,
-    account: detectAccount(),
-  };
+    modelRequested,
+    effortRequested,
+    afterLabel: chip.afterLabel,
+    modelActualLabel,
+    modelChanged: chip.modelChanged,
+    chipUnreadable: chip.chipUnreadable,
+  });
 };
 
 const KB_CS_SUPERSEDE = "kb-gemini-cs-supersede";
@@ -2760,6 +3165,154 @@ const runRemoteKind = async (kind, params, emit) => {
   }
 };
 
+const pingContentResponse = () => {
+  const composer = findComposer();
+  const leftover = composer ? H.composerText(composer) : "";
+  return {
+    ok: true,
+    build: EXT_BUILD,
+    contentHash: CONTENT_HASH,
+    conversation_id: conversationIdFromUrl(),
+    account: detectAccount(),
+    title: pageTitle(),
+    composer_chars: leftover.trim().length,
+    composer_unsent: leftover.trim().length > 0 && !conversationIdFromUrl(),
+    generating: isGenerating(),
+    user_query_count: document.querySelectorAll("user-query").length,
+  };
+};
+
+const failDiagContentResponse = () => {
+  const debug = Models.buildDebugPayload("fail_diag");
+  return {
+    ok: true,
+    fail_diag: collectFailDiag(),
+    composer_text: composerFullText(),
+    ...debug,
+  };
+};
+
+const handleRemoteCancelMessage = (msg, sendResponse) => {
+  const cid = msg.commandId;
+  // Cancel is per command. A stale cancel for another id must not abort this tab's slot.
+  const activeId = Page.getRemoteCommandId();
+  if (cid && activeId && cid !== activeId) {
+    sendResponse({ ok: true, ignored: true });
+    return;
+  }
+  Page.setRemoteAborted(true);
+  sendResponse({ ok: true, aborted: true });
+};
+
+const remoteStillMine = (genAtStart) => Page.generation() === genAtStart;
+
+const remoteOwnsSlot = (commandId) => Page.getRemoteCommandId() === commandId;
+
+const emitRemoteEvent = (commandId, genAtStart, type, payload) => {
+  if (!remoteStillMine(genAtStart) || Page.isRemoteAborted()) return;
+  chrome.runtime.sendMessage({
+    type: MsgType.REMOTE_EVENT,
+    commandId,
+    eventType: type,
+    payload: payload || {},
+  });
+};
+
+const respondRemoteSuccess = (sendResponse, result) => {
+  if (Page.isRemoteAborted()) {
+    sendResponse({
+      ok: false,
+      error: "command cancelled",
+      cancelled: true,
+      fail_diag: collectFailDiag(),
+      composer_text: composerFullText(),
+      ...Models.buildDebugPayload("cancelled"),
+    });
+    return;
+  }
+  sendResponse({ ok: true, result });
+};
+
+const remoteErrorDebug = (err) =>
+  err?.debug_html != null
+    ? {
+        debug_html: err.debug_html,
+        debug_reason: err.debug_reason,
+        debug_html_length: err.debug_html_length,
+        debug_url: err.debug_url,
+        debug_title: err.debug_title,
+        debug_menu: err.debug_menu,
+      }
+    : Models.buildDebugPayload(err?.debug_reason || "query_failed");
+
+const respondRemoteFailure = (sendResponse, err) => {
+  if (err?.unknownKind) {
+    sendResponse({ ok: false, error: String(err?.message ?? err) });
+    return;
+  }
+  noteCdpLast(err);
+  sendResponse({
+    ok: false,
+    error: String(err?.message ?? err),
+    captcha: !!err?.captcha,
+    cancelled: !!err?.cancelled,
+    fail_diag: err?.fail_diag || collectFailDiag(),
+    composer_text:
+      err?.composer_text != null ? err.composer_text : composerFullText(),
+    ...remoteErrorDebug(err),
+  });
+};
+
+const clearRemoteSlotIfOwned = (commandId, genAtStart) => {
+  // Clear our slot even if generation bumped mid-flight (avoid sticky lock).
+  if (remoteStillMine(genAtStart) || remoteOwnsSlot(commandId)) {
+    Page.setRemoteActive(false);
+    Page.clearRemoteCommandIdIf(commandId);
+    if (remoteStillMine(genAtStart)) Page.setRemoteAborted(false);
+    Page.endRemoteAbortScope();
+  }
+};
+
+const runRemoteOnTab = async (commandId, kind, params, genAtStart, sendResponse) => {
+  try {
+    const result = await runRemoteKind(kind, params || {}, (type, payload) =>
+      emitRemoteEvent(commandId, genAtStart, type, payload)
+    );
+    if (!remoteStillMine(genAtStart)) return;
+    respondRemoteSuccess(sendResponse, result);
+  } catch (err) {
+    if (!remoteStillMine(genAtStart)) return;
+    respondRemoteFailure(sendResponse, err);
+  } finally {
+    clearRemoteSlotIfOwned(commandId, genAtStart);
+  }
+};
+
+const takeRemoteTabSlot = (msg) => {
+  // SW only dispatches REMOTE when it owns this tab slot. A stuck
+  // remoteActive (killed CLI / finally skipped after gen bump) must not
+  // reject forever — abort the stale holder and take over.
+  if (Page.isRemoteActive()) {
+    Page.setRemoteAborted(true);
+    Page.bumpGeneration();
+    Page.setRemoteActive(false);
+    Page.setRemoteCommandId(null);
+  }
+  const { commandId, kind, params } = msg;
+  const genAtStart = Page.generation();
+  Page.setRemoteCommandId(commandId || null);
+  Page.beginRemoteAbortScope();
+  Page.setRemoteActive(true);
+  return { commandId, kind, params, genAtStart };
+};
+
+const handleRemoteCommandMessage = (msg, sendResponse) => {
+  const { commandId, kind, params, genAtStart } = takeRemoteTabSlot(msg);
+  (async () => {
+    await runRemoteOnTab(commandId, kind, params, genAtStart, sendResponse);
+  })();
+};
+
 const handleRemoteMessage = (msg, _sender, sendResponse) => {
   if (!msg || !msg.type) return false;
 
@@ -2769,102 +3322,76 @@ const handleRemoteMessage = (msg, _sender, sendResponse) => {
       return true;
 
     case MsgType.PING:
-      sendResponse({
-        ok: true,
-        build: EXT_BUILD,
-        contentHash: CONTENT_HASH,
-        conversation_id: conversationIdFromUrl(),
-        account: detectAccount(),
-        title: pageTitle(),
-      });
+      sendResponse(pingContentResponse());
       return true;
 
-    case MsgType.REMOTE_CANCEL: {
-      const cid = msg.commandId;
-      // Cancel is per command. A stale cancel for another id must not abort this tab's slot.
-      const activeId = Page.getRemoteCommandId();
-      if (cid && activeId && cid !== activeId) {
-        sendResponse({ ok: true, ignored: true });
-        return true;
-      }
-      Page.setRemoteAborted(true);
-      sendResponse({ ok: true, aborted: true });
+    case MsgType.FAIL_DIAG:
+      sendResponse(failDiagContentResponse());
       return true;
-    }
 
-    case MsgType.REMOTE: {
-      // SW only dispatches REMOTE when it owns this tab slot. A stuck
-      // remoteActive (killed CLI / finally skipped after gen bump) must not
-      // reject forever — abort the stale holder and take over.
-      if (Page.isRemoteActive()) {
-        Page.setRemoteAborted(true);
-        Page.bumpGeneration();
-        Page.setRemoteActive(false);
-        Page.setRemoteCommandId(null);
-      }
-      const { commandId, kind, params } = msg;
-      const genAtStart = Page.generation();
-      Page.setRemoteCommandId(commandId || null);
-      Page.beginRemoteAbortScope();
-      Page.setRemoteActive(true);
-      (async () => {
-        const stillMine = () => Page.generation() === genAtStart;
-        const ownsSlot = () => Page.getRemoteCommandId() === commandId;
-        const emit = async (type, payload) => {
-          if (!stillMine() || Page.isRemoteAborted()) return;
-          chrome.runtime.sendMessage({
-            type: MsgType.REMOTE_EVENT,
-            commandId,
-            eventType: type,
-            payload: payload || {},
-          });
-        };
-        try {
-          const result = await runRemoteKind(kind, params || {}, emit);
-          if (!stillMine()) return;
-          if (Page.isRemoteAborted()) {
-            sendResponse({
-              ok: false,
-              error: "command cancelled",
-              cancelled: true,
-            });
-            return;
-          }
-          sendResponse({ ok: true, result });
-        } catch (err) {
-          if (!stillMine()) return;
-          if (err?.unknownKind) {
-            sendResponse({ ok: false, error: String(err?.message ?? err) });
-            return;
-          }
-          sendResponse({
-            ok: false,
-            error: String(err?.message ?? err),
-            captcha: !!err?.captcha,
-            cancelled: !!err?.cancelled,
-            debug_html: err?.debug_html,
-            debug_reason: err?.debug_reason,
-            debug_html_length: err?.debug_html_length,
-            debug_url: err?.debug_url,
-            debug_title: err?.debug_title,
-            debug_menu: err?.debug_menu,
-          });
-        } finally {
-          // Clear our slot even if generation bumped mid-flight (avoid sticky lock).
-          if (stillMine() || ownsSlot()) {
-            Page.setRemoteActive(false);
-            Page.clearRemoteCommandIdIf(commandId);
-            if (stillMine()) Page.setRemoteAborted(false);
-            Page.endRemoteAbortScope();
-          }
-        }
-      })();
+    case MsgType.REMOTE_CANCEL:
+      handleRemoteCancelMessage(msg, sendResponse);
       return true;
-    }
+
+    case MsgType.REMOTE:
+      handleRemoteCommandMessage(msg, sendResponse);
+      return true;
 
     default:
       return false;
   }
+};
+
+const createContentBootBag = () => ({
+  disposed: false,
+  disposers: {
+    onMessage: null,
+    popstate: null,
+    visibility: null,
+    pollTimeoutIds: [],
+  },
+});
+
+const disposeContentBoot = (boot) => {
+  if (boot.disposed) return;
+  boot.disposed = true;
+  Page.setRemoteAborted(true);
+  Page.bumpGeneration();
+  Page.setRemoteActive(false);
+  Page.setRemoteCommandId(null);
+  Page.clearContentHashActiveIf(CONTENT_HASH);
+  Page.setContentListener(null);
+  if (boot.disposers.onMessage) {
+    chrome.runtime.onMessage.removeListener(boot.disposers.onMessage);
+    boot.disposers.onMessage = null;
+  }
+  if (boot.disposers.popstate) {
+    window.removeEventListener("popstate", boot.disposers.popstate);
+    boot.disposers.popstate = null;
+  }
+  if (boot.disposers.visibility) {
+    document.removeEventListener("visibilitychange", boot.disposers.visibility);
+    boot.disposers.visibility = null;
+  }
+  for (const tid of boot.disposers.pollTimeoutIds) clearTimeout(tid);
+  boot.disposers.pollTimeoutIds = [];
+  Page.clearExtractDebounce();
+};
+
+const pollUrlChange = (boot) => {
+  if (boot.disposed) return;
+  const id = conversationIdFromUrl();
+  if (id && id !== Page.lastScheduledCid()) {
+    Page.setLastScheduledCid(id);
+    scheduleExtract();
+  }
+  const tid = setTimeout(() => pollUrlChange(boot), sampleGauss(5200, 1100, 2800, 9000));
+  boot.disposers.pollTimeoutIds.push(tid);
+};
+
+const onContentVisibility = () => {
+  // Extract when shown again (mid-gen no longer steals OS focus on hide).
+  if (document.visibilityState === "visible") scheduleExtract();
 };
 
 // Same-world re-inject of the same build must not tear down an in-flight query —
@@ -2876,70 +3403,25 @@ if (Page.contentHashActive() === CONTENT_HASH && Page.contentListener()) {
   window.dispatchEvent(new Event(KB_CS_SUPERSEDE));
   Page.setContentHashActive(CONTENT_HASH);
 
-  let csDisposed = false;
-  const csDisposers = {
-    onMessage: null,
-    popstate: null,
-    visibility: null,
-    pollTimeoutIds: [],
-  };
+  const boot = createContentBootBag();
 
-  const disposeContentBoot = () => {
-    if (csDisposed) return;
-    csDisposed = true;
-    Page.setRemoteAborted(true);
-    Page.bumpGeneration();
-    Page.setRemoteActive(false);
-    Page.setRemoteCommandId(null);
-    Page.clearContentHashActiveIf(CONTENT_HASH);
-    Page.setContentListener(null);
-    if (csDisposers.onMessage) {
-      chrome.runtime.onMessage.removeListener(csDisposers.onMessage);
-      csDisposers.onMessage = null;
-    }
-    if (csDisposers.popstate) {
-      window.removeEventListener("popstate", csDisposers.popstate);
-      csDisposers.popstate = null;
-    }
-    if (csDisposers.visibility) {
-      document.removeEventListener("visibilitychange", csDisposers.visibility);
-      csDisposers.visibility = null;
-    }
-    for (const tid of csDisposers.pollTimeoutIds) clearTimeout(tid);
-    csDisposers.pollTimeoutIds = [];
-    Page.clearExtractDebounce();
-  };
+  window.addEventListener(KB_CS_SUPERSEDE, () => disposeContentBoot(boot), { once: true });
 
-  window.addEventListener(KB_CS_SUPERSEDE, disposeContentBoot, { once: true });
-
-  csDisposers.onMessage = handleRemoteMessage;
-  chrome.runtime.onMessage.addListener(csDisposers.onMessage);
-  Page.setContentListener(csDisposers.onMessage);
+  boot.disposers.onMessage = handleRemoteMessage;
+  chrome.runtime.onMessage.addListener(boot.disposers.onMessage);
+  Page.setContentListener(boot.disposers.onMessage);
   Page.bindThrowIfRemoteAborted();
 
   // Soft URL poll instead of wrapping history.pushState (less fingerprintable).
-  const pollUrlChange = () => {
-    if (csDisposed) return;
-    const id = conversationIdFromUrl();
-    if (id && id !== Page.lastScheduledCid()) {
-      Page.setLastScheduledCid(id);
-      scheduleExtract();
-    }
-    const tid = setTimeout(pollUrlChange, sampleGauss(5200, 1100, 2800, 9000));
-    csDisposers.pollTimeoutIds.push(tid);
-  };
-  csDisposers.pollTimeoutIds.push(
-    setTimeout(pollUrlChange, sampleGauss(2800, 700, 1200, 5000))
+  boot.disposers.pollTimeoutIds.push(
+    setTimeout(() => pollUrlChange(boot), sampleGauss(2800, 700, 1200, 5000))
   );
 
-  csDisposers.popstate = scheduleExtract;
-  window.addEventListener("popstate", csDisposers.popstate);
+  boot.disposers.popstate = scheduleExtract;
+  window.addEventListener("popstate", boot.disposers.popstate);
 
-  csDisposers.visibility = () => {
-    // Extract when shown again (mid-gen no longer steals OS focus on hide).
-    if (document.visibilityState === "visible") scheduleExtract();
-  };
-  document.addEventListener("visibilitychange", csDisposers.visibility);
+  boot.disposers.visibility = onContentVisibility;
+  document.addEventListener("visibilitychange", boot.disposers.visibility);
 
   scheduleExtract();
 } // end boot for new hash / new world

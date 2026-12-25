@@ -117,6 +117,7 @@ const MsgType = freeze({
   TRUSTED_INPUT: "kb_trusted_input",
   FOCUS_TAB: "kb_focus_tab",
   PING: "kb_ping",
+  FAIL_DIAG: "kb_fail_diag",
   REMOTE: "kb_remote",
   REMOTE_EVENT: "kb_remote_event",
   REMOTE_CANCEL: "kb_remote_cancel",

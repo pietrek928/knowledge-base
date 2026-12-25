@@ -51,14 +51,19 @@ const callTrusted = async (action, payload = {}) => {
  *   (no OS window focus). true: activate tab + OS window — stalls only.
  */
 const focusTab = async ({ stealOsFocus = false } = {}) => {
+  let res;
   try {
-    const res = await chrome.runtime.sendMessage({
+    res = await chrome.runtime.sendMessage({
       type: MsgType.FOCUS_TAB,
       stealOsFocus: !!stealOsFocus,
     });
-    if (res?.ok === false) return res;
   } catch (err) {
-    return { ok: false, error: String(err?.message ?? err) };
+    return {
+      ok: false,
+      stole: false,
+      visible: document.visibilityState === "visible",
+      error: String(err?.message ?? err),
+    };
   }
   // Wait until the document is visible (activate/steal is async across processes).
   const t0 = Date.now();
@@ -70,7 +75,14 @@ const focusTab = async ({ stealOsFocus = false } = {}) => {
   } else {
     await sleep(sampleGauss(80, 25, 40, 150));
   }
-  return { ok: true, visible: document.visibilityState === "visible" };
+  const visible = document.visibilityState === "visible";
+  return {
+    ok: res?.ok !== false,
+    stole: !!res?.stole,
+    visible,
+    error: res?.error,
+    quiet: !!res?.quiet,
+  };
 };
 
 const focusEl = (el) => {
@@ -153,6 +165,12 @@ const dispatchPointer = (el, type, x, y, buttons, prev) => {
   el.dispatchEvent(new MouseEvent(mouseType, opts));
 };
 
+/** Element under the persisted cursor, else the document scroller. */
+const scrollElAtCursor = (cur) =>
+  document.elementFromPoint(cur.x, cur.y) ||
+  document.scrollingElement ||
+  document.body;
+
 const humanScroll = async (deltaY) => {
   const cap = sampleGauss(520, 120, 240, 720);
   const sign = deltaY === 0 ? 1 : Math.sign(deltaY);
@@ -170,13 +188,9 @@ const humanScroll = async (deltaY) => {
   if (trusted?.ok) return;
 
   const step = total / steps;
-  const scrollEl = () =>
-    document.elementFromPoint(cur.x, cur.y) ||
-    document.scrollingElement ||
-    document.body;
   for (let i = 0; i < steps; i++) {
     const dy = step + rand(-4, 4);
-    const target = scrollEl();
+    const target = scrollElAtCursor(cur);
     target.dispatchEvent(
       new WheelEvent("wheel", {
         bubbles: true,
@@ -306,54 +320,56 @@ const humanMoveTo = async (el) => {
   );
 };
 
-const humanClick = async (el, opts = {}) => {
-  if (!el) throw new Error("humanClick: missing element");
-  const forceCdp = !!opts.forceCdp;
-  await scrollIntoViewHuman(el);
-  const rect = el.getBoundingClientRect();
-  const x = rect.left + rect.width * rand(0.25, 0.75);
-  const y = rect.top + rect.height * rand(0.25, 0.75);
-  const cur = cursor();
-  const path = bezierPoints(cur.x, cur.y, x, y, Math.floor(rand(14, 28)));
+const clickPathFor = (cur, x, y, direct) =>
+  // Submit / composer recovery: one move to the target — no bezier walk.
+  direct
+    ? [{ x: Math.round(x), y: Math.round(y) }]
+    : bezierPoints(cur.x, cur.y, x, y, Math.floor(rand(14, 28))).map((p) => ({
+        x: Math.round(p.x),
+        y: Math.round(p.y),
+      }));
 
-  const trusted = await callTrusted(TrustedAction.CLICK, {
-    path: path.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) })),
-    x: Math.round(x),
-    y: Math.round(y),
-    ...(forceCdp ? { forceCdp: true } : {}),
-  });
-  cur.x = x;
-  cur.y = y;
-  if (trusted?.ok) {
-    try {
-      el.focus();
-    } catch {
-      /* ignore */
-    }
-    return;
-  }
-  // Submit Send fallback must be CDP-trusted; never synthesize.
-  if (forceCdp) {
-    throw new Error(
+const throwForceCdpClick = (trusted) => {
+  throw Object.assign(
+    new Error(
       `forceCdp click failed: ${trusted?.reason || trusted?.error || "not ok"}`
-    );
-  }
-
-  // Hidden or unfocused tab: Chrome clamps timers (≥1s/point). Skip the bezier
-  // walk so a failed picker open does not burn minutes — one direct click,
-  // then return so callers (openPicker) can steal focus and retry.
-  const skipWalk = document.visibilityState !== "visible" || !document.hasFocus();
-  if (!skipWalk) {
-    let prev = { x: cur.x, y: cur.y };
-    for (const p of path) {
-      const target = document.elementFromPoint(p.x, p.y) || el;
-      dispatchPointer(target, "pointermove", p.x, p.y, 0, prev);
-      prev = p;
-      await sleep(sampleGauss(12, 4, 6, 28));
+    ),
+    {
+      cdpTimeout: !!trusted?.cdpTimeout,
+      cdpMethod: trusted?.cdpMethod,
+      cdpType: trusted?.cdpType,
     }
-    await sleep(sampleGauss(50, 15, 30, 80));
+  );
+};
+
+/** CDP-ok path: focus the target and return the trusted result. */
+const humanClickCdpOk = (el, trusted) => {
+  try {
+    el.focus();
+  } catch {
+    /* ignore */
   }
+  return trusted;
+};
+
+const walkClickPath = async (el, path) => {
+  const cur = cursor();
+  let prev = { x: cur.x, y: cur.y };
+  for (const p of path) {
+    const target = document.elementFromPoint(p.x, p.y) || el;
+    dispatchPointer(target, "pointermove", p.x, p.y, 0, prev);
+    prev = p;
+    await sleep(sampleGauss(12, 4, 6, 28));
+  }
+  await sleep(sampleGauss(50, 15, 30, 80));
+};
+
+const dispatchSyntheticClick = (el, x, y, skipWalk) => {
   dispatchPointer(el, "pointerdown", x, y, 1, { x, y });
+  return skipWalk;
+};
+
+const finishSyntheticClick = async (el, x, y, skipWalk) => {
   if (!skipWalk) await sleep(sampleGauss(70, 20, 40, 120));
   dispatchPointer(el, "pointerup", x, y, 0, { x, y });
   const scr = screenXY(x, y);
@@ -376,6 +392,44 @@ const humanClick = async (el, opts = {}) => {
   } catch {
     /* ignore */
   }
+};
+
+/**
+ * Hidden or unfocused tab: Chrome clamps timers (≥1s/point). Skip the bezier
+ * walk so a failed picker open does not burn minutes — one direct click,
+ * then return so callers (openPicker) can steal focus and retry.
+ */
+const humanClickSynthetic = async (el, path, x, y) => {
+  const skipWalk = document.visibilityState !== "visible" || !document.hasFocus();
+  if (!skipWalk) await walkClickPath(el, path);
+  dispatchSyntheticClick(el, x, y, skipWalk);
+  await finishSyntheticClick(el, x, y, skipWalk);
+};
+
+const humanClick = async (el, opts = {}) => {
+  if (!el) throw new Error("humanClick: missing element");
+  const forceCdp = !!opts.forceCdp;
+  const direct = !!opts.direct;
+  await scrollIntoViewHuman(el);
+  const rect = el.getBoundingClientRect();
+  const x = rect.left + rect.width * rand(0.25, 0.75);
+  const y = rect.top + rect.height * rand(0.25, 0.75);
+  const cur = cursor();
+  const path = clickPathFor(cur, x, y, direct);
+
+  const trusted = await callTrusted(TrustedAction.CLICK, {
+    path,
+    x: Math.round(x),
+    y: Math.round(y),
+    ...(forceCdp ? { forceCdp: true } : {}),
+    ...(direct ? { direct: true } : {}),
+  });
+  cur.x = x;
+  cur.y = y;
+  if (trusted?.ok) return humanClickCdpOk(el, trusted);
+  // Submit Send fallback must be CDP-trusted; never synthesize.
+  if (forceCdp) throwForceCdpClick(trusted);
+  await humanClickSynthetic(el, path, x, y);
 };
 
 const setNativeValue = (el, value) => {
@@ -764,8 +818,15 @@ const humanKey = async (el, key, opts = {}) => {
   const trusted = await callTrusted(TrustedAction.KEY, meta);
   if (trusted?.ok) return;
   if (requireCdp) {
-    throw new Error(
-      `CDP key failed: ${trusted?.reason || trusted?.error || "not ok"}`
+    throw Object.assign(
+      new Error(
+        `CDP key failed: ${trusted?.reason || trusted?.error || "not ok"}`
+      ),
+      {
+        cdpTimeout: !!trusted?.cdpTimeout,
+        cdpMethod: trusted?.cdpMethod,
+        cdpType: trusted?.cdpType,
+      }
     );
   }
   if (el) await fireKeyPairFallback(el, key === "Enter" ? "\n" : key);
@@ -781,7 +842,7 @@ const humanPasteImage = async (el, image) => {
   if (!image?.data_base64 && !image?.dataBase64) {
     throw new Error("humanPasteImage: missing data_base64");
   }
-  await humanClick(el);
+  await humanClick(el, { forceCdp: true, direct: true });
   await sleep(sampleGauss(160, 45, 80, 300));
   focusEl(el);
   const trusted = await callTrusted(TrustedAction.PASTE, {
@@ -796,7 +857,12 @@ const humanPasteImage = async (el, image) => {
     new Error(
       `image paste failed: ${trusted?.reason || trusted?.error || "not ok"}`
     ),
-    { imagePasteFailed: true, cdpTimeout: !!trusted?.cdpTimeout }
+    {
+      imagePasteFailed: true,
+      cdpTimeout: !!trusted?.cdpTimeout,
+      cdpMethod: trusted?.cdpMethod,
+      cdpType: trusted?.cdpType,
+    }
   );
 };
 

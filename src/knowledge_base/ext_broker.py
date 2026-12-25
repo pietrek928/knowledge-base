@@ -29,6 +29,20 @@ MIN_TIMEOUT_S = 10
 MAX_TIMEOUT_S = 600
 TERMINAL = TERMINAL_STATUSES  # alias for callers/tests
 
+# Fields merged onto a wall-clock TIMEOUT so CLI evidence spill is not empty.
+_TIMEOUT_DIAG_KEYS = (
+    "fail_diag",
+    "debug_reason",
+    "debug_html",
+    "debug_html_length",
+    "debug_url",
+    "debug_title",
+    "debug_menu",
+    "composer_text",
+    "submit_phase",
+    "compose_phase",
+)
+
 
 def clamp_timeout(v: Any, default: int = DEFAULT_QUERY_TIMEOUT_S) -> int:
     try:
@@ -159,17 +173,7 @@ class ExtBroker:
             # commands don't sit forever; once started_at is set, pacing is excluded.
             if self._cmd_age_s(cmd) < cmd.timeout_s:
                 continue
-            cmd.status = CommandStatus.TIMEOUT
-            cmd.error = "command timed out"
-            cmd.result = {"error": "command timed out"}
-            cmd.events.append(
-                {
-                    "seq": len(cmd.events) + 1,
-                    "type": EventType.TIMEOUT,
-                    "payload": cmd.result,
-                    "ts": time.time(),
-                }
-            )
+            self._mark_command_timeout(cmd)
             if cmd.claimed_by and cmd.claimed_by in self._browsers:
                 self._sync_capacity(self._browsers[cmd.claimed_by])
             cmd.wake.set()
@@ -184,6 +188,84 @@ class ExtBroker:
             self._sync_capacity(reg)
             if prev_busy and not reg.busy:
                 log.info("cleared stale busy flag browser_id=%s", bid[:8])
+
+    def _timeout_result_from_events(self, cmd: Command) -> dict[str, Any]:
+        """Build a TIMEOUT result that keeps the error string plus last diagnosis fields."""
+        out: dict[str, Any] = {"error": "command timed out"}
+        last_delta: dict[str, Any] | None = None
+        for ev in reversed(cmd.events):
+            payload = ev.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            if last_delta is None and ev.get("type") == EventType.DELTA:
+                last_delta = payload
+            for key in _TIMEOUT_DIAG_KEYS:
+                if out.get(key) in (None, "", {}) and payload.get(key) not in (None, ""):
+                    out[key] = payload[key]
+        if last_delta is not None:
+            out["last_delta"] = {
+                k: v
+                for k, v in last_delta.items()
+                if k not in ("debug_html", "composer_text")
+            }
+            for phase_key in ("submit_phase", "compose_phase"):
+                if out.get(phase_key) is None and last_delta.get(phase_key) is not None:
+                    out[phase_key] = last_delta[phase_key]
+        return out
+
+    def _merge_late_fail_diag(
+        self, cmd: Command, type: str, payload: dict[str, Any] | None
+    ) -> bool:
+        """Keep terminal status sticky, but attach late fail evidence onto result."""
+        if type not in (
+            EventType.ERROR,
+            EventType.TIMEOUT,
+            EventType.CANCELLED,
+        ):
+            return False
+        if not isinstance(payload, dict) or not payload:
+            return False
+        result = dict(cmd.result) if isinstance(cmd.result, dict) else {}
+        changed = False
+        for key in _TIMEOUT_DIAG_KEYS + ("last_delta_phase", "last_delta"):
+            incoming = payload.get(key)
+            if incoming in (None, "", {}):
+                continue
+            current = result.get(key)
+            if current in (None, "", {}):
+                result[key] = incoming
+                changed = True
+        if not changed:
+            return False
+        cmd.result = result
+        next_seq = (cmd.events[-1]["seq"] + 1) if cmd.events else 1
+        cmd.events.append(
+            {
+                "seq": next_seq,
+                "type": type,
+                "payload": payload,
+                "ts": time.time(),
+                "late": True,
+            }
+        )
+        cmd.wake.set()
+        return True
+
+    def _mark_command_timeout(self, cmd: Command) -> None:
+        """Mark TIMEOUT with merged last-event diagnosis. No-op if already terminal."""
+        if cmd.status in TERMINAL:
+            return
+        cmd.status = CommandStatus.TIMEOUT
+        cmd.error = "command timed out"
+        cmd.result = self._timeout_result_from_events(cmd)
+        cmd.events.append(
+            {
+                "seq": len(cmd.events) + 1,
+                "type": EventType.TIMEOUT,
+                "payload": cmd.result,
+                "ts": time.time(),
+            }
+        )
 
     def live_browsers(self) -> list[dict[str, Any]]:
         self._prune_browsers()
@@ -719,17 +801,20 @@ class ExtBroker:
             if cmd.status in TERMINAL and status_changing:
                 if cmd.claimed_by and cmd.claimed_by in self._browsers:
                     self._sync_capacity(self._browsers[cmd.claimed_by])
+                merged = self._merge_late_fail_diag(cmd, type, payload)
                 log.info(
-                    "ignoring late %s on terminal command id=%s status=%s",
+                    "ignoring late %s on terminal command id=%s status=%s%s",
                     type,
                     cmd.id[:8],
                     cmd.status,
+                    " (merged fail_diag)" if merged else "",
                 )
                 return {
                     "ignored": True,
                     "status": cmd.status,
                     "type": type,
                     "payload": payload or {},
+                    "merged_fail_diag": merged,
                 }
             next_seq = (cmd.events[-1]["seq"] + 1) if cmd.events else 1
             event = {
@@ -847,7 +932,10 @@ class ExtBroker:
                 return self._cmd_public(cmd)
             cmd.status = CommandStatus.CANCELLED
             cmd.error = reason
-            cmd.result = {"error": reason, "cancelled": True}
+            merged = self._timeout_result_from_events(cmd)
+            merged["error"] = reason
+            merged["cancelled"] = True
+            cmd.result = merged
             cmd.events.append(
                 {
                     "seq": len(cmd.events) + 1,
@@ -877,18 +965,10 @@ class ExtBroker:
             left = cmd.timeout_s - self._cmd_age_s(cmd)
             if left <= 0:
                 async with self._lock:
+                    # Terminal is sticky: an extension TIMEOUT/ERROR that already
+                    # landed (often with fail_diag) must not be overwritten.
                     if cmd.status not in TERMINAL:
-                        cmd.status = CommandStatus.TIMEOUT
-                        cmd.error = "command timed out"
-                        cmd.result = {"error": "command timed out"}
-                        cmd.events.append(
-                            {
-                                "seq": len(cmd.events) + 1,
-                                "type": EventType.TIMEOUT,
-                                "payload": cmd.result,
-                                "ts": time.time(),
-                            }
-                        )
+                        self._mark_command_timeout(cmd)
                         if cmd.claimed_by and cmd.claimed_by in self._browsers:
                             self._sync_capacity(self._browsers[cmd.claimed_by])
                         if cmd.parent_id:

@@ -10,6 +10,22 @@ const throwIfAborted = (signal) => {
   if (signal?.aborted) throw cancelledError();
 };
 
+/** Timeout path: settle once, drop the abort listener, resolve. */
+const settleAbortableSleepOk = (waiter) => {
+  if (!waiter || waiter.settled) return;
+  waiter.settled = true;
+  waiter.signal?.removeEventListener?.("abort", waiter.onAbort);
+  waiter.resolve();
+};
+
+/** Abort path: settle once, clear the timeout, reject cancelled. */
+const settleAbortableSleepAbort = (waiter) => {
+  if (!waiter || waiter.settled) return;
+  waiter.settled = true;
+  clearTimeout(waiter.tid);
+  waiter.reject(cancelledError());
+};
+
 /**
  * Sleep `ms`, rejecting early if `signal` aborts.
  * @param {number} ms
@@ -23,21 +39,18 @@ export const abortableSleep = (ms, signal) => {
     return Promise.resolve();
   }
   return new Promise((resolve, reject) => {
-    let settled = false;
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(tid);
-      reject(cancelledError());
+    const waiter = {
+      settled: false,
+      tid: 0,
+      signal,
+      resolve,
+      reject,
+      onAbort: null,
     };
-    const tid = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener?.("abort", onAbort);
-      resolve();
-    }, wait);
+    waiter.onAbort = settleAbortableSleepAbort.bind(null, waiter);
+    waiter.tid = setTimeout(settleAbortableSleepOk, wait, waiter);
     if (signal) {
-      signal.addEventListener("abort", onAbort, { once: true });
+      signal.addEventListener("abort", waiter.onAbort, { once: true });
     }
   });
 };
